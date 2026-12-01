@@ -26,6 +26,7 @@ struct MedialAxis
     std::vector<AxisVertex> vertices;
     std::vector<AxisEdge> edges;
     std::size_t voronoiEdges = 0;
+    double diagramMs = 0, extractionMs = 0;
 };
 
 // Medial axis of the free space bounded by `loops` (free space to the left of each loop),

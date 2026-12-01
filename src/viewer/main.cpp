@@ -356,11 +356,15 @@ int run(const Options &options)
     // Explicit corridor map.
     ecm::BuildSettings ecmSettings;
     std::optional<ecm::Map> ecmMap;
+    std::unique_ptr<ecm::MapCache> ecmCache;
+    ecm::MapCache::Future pendingEcm;
+    std::vector<double> areaWeights;
     ecm_ovstage::EcmDisplay ecmDisplay;
     if (options.lineWidth > 0)
         ecmDisplay.lineWidth = options.lineWidth;
     std::string ecmInfo;
     bool createEcm = options.createEcm, clearEcm = false, updateOverlay = false;
+    bool showAreaMeshes = false, updateAreaMarkers = false;
     int screenshotFrames = 0;
     while (!glfwWindowShouldClose(window.handle))
     {
@@ -434,18 +438,48 @@ int run(const Options &options)
             }
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("Corridors narrower than this are drawn red or hidden. Applies immediately.");
-            parameter("Actor height (m)", ecmSettings.actorHeight, 0.1f, 2);
-            parameter("Max slope (deg)", ecmSettings.maxSlopeDegrees, 1, 1);
-            parameter("Max step (m)", ecmSettings.maxStepHeight, 0.05f, 2);
+            bool changedFloor = parameter("Actor height (m)", ecmSettings.actorHeight, 0.1f, 2);
+            changedFloor |= parameter("Max slope (deg)", ecmSettings.maxSlopeDegrees, 1, 1);
+            changedFloor |= parameter("Max step (m)", ecmSettings.maxStepHeight, 0.05f, 2);
             if (ImGui::CollapsingHeader("Advanced"))
             {
-                parameter("Cell size (m)", ecmSettings.cellSize, 0.01f, 3);
+                changedFloor |= parameter("Cell size (m)", ecmSettings.cellSize, 0.01f, 3);
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Voxel size of the floor analysis. Smaller is more accurate and slower.");
             }
             ImGui::PopItemWidth();
+            if (changedFloor && ecmCache)
+                createEcm = true;
             if (viewer::imgui_widgets::button_full_width("Create ECM"))
                 createEcm = true;
+            if (ecmCache)
+            {
+                const auto &numbers = ecmCache->scene().areaNumbers();
+                bool changed = false;
+                for (std::size_t i = 0; i < numbers.size(); ++i)
+                {
+                    bool allowed = areaWeights[i] != -1;
+                    const auto label = "Area " + std::to_string(numbers[i]) + " allowed";
+                    if (ImGui::Checkbox(label.c_str(), &allowed))
+                    {
+                        areaWeights[i] = allowed ? 1 : -1;
+                        changed = true;
+                    }
+                }
+                if (changed && !createEcm)
+                {
+                    pendingEcm = ecmCache->request(areaWeights);
+                    ecmMap.reset();
+                    updateOverlay = true;
+                }
+                if (pendingEcm.valid())
+                    ImGui::TextWrapped("Building area ECM in background...");
+                ImGui::Text("ECM variants: %zu", ecmCache->size());
+                if (!numbers.empty())
+                    updateAreaMarkers |= ImGui::Checkbox("Show area meshes", &showAreaMeshes);
+                if (!ecmMap && viewer::imgui_widgets::button_full_width("Clear ECM"))
+                    clearEcm = true;
+            }
             if (ecmMap)
             {
                 ImGui::TextWrapped("%s", ecmInfo.c_str());
@@ -538,7 +572,7 @@ int run(const Options &options)
             else
                 rtx.render(camera, rw, rh);
             // Let the path tracer converge for a moment before capturing.
-            if (!options.screenshot.empty() && !createEcm && ++screenshotFrames == 60)
+            if (!options.screenshot.empty() && !createEcm && !pendingEcm.valid() && ++screenshotFrames == 60)
             {
                 writeBmp(options.screenshot, rtx.pixels(), rtx.width(), rtx.height());
                 std::printf("Screenshot written: %s\n", options.screenshot.u8string().c_str());
@@ -577,10 +611,13 @@ int run(const Options &options)
             actions.dragButton = -1;
             try
             {
-                std::optional<ecm::Map> built;
+                std::unique_ptr<ecm::MapCache> preparedCache;
                 withBusyDialog(window.handle, "Creating ECM", [&](const Status &status) {
                     status("Extracting scene triangles...");
                     auto triangles = rtx.extractTriangles();
+                    std::printf("Area markers: %zu meshes\n", triangles.areas.size());
+                    for (const auto &area : triangles.areas)
+                        std::printf("  areaNr = %d\n", area.number);
                     std::printf("Stage geometry: %zu meshes, %zu shapes, %zu instances, %zu hidden, %zu triangles, "
                                 "%s-up, %g m/unit\n",
                                 triangles.meshes, triangles.primitives, triangles.instances, triangles.hidden,
@@ -591,22 +628,16 @@ int run(const Options &options)
                     settings.metersPerUnit = triangles.metersPerUnit;
                     status("Building the corridor map from " + std::to_string(triangles.mesh.indices.size() / 3) +
                            " triangles...");
-                    built = ecm::build(triangles.mesh, settings);
-                    status("Updating the overlay...");
-                    rtx.setOverlay(ecm_ovstage::ecmOverlayLayer(*built, ecmDisplay, rtx.overlayRoot()));
+                    preparedCache = std::make_unique<ecm::MapCache>(ecm::prepare(triangles.mesh, settings, triangles.areas));
                 });
-                ecmMap = std::move(built);
-                const auto &s = ecmMap->stats;
-                char text[512];
-                std::snprintf(text, sizeof(text),
-                              "%zu vertices, %zu edges\n%d x %d cells of %.3f m, %zu on the floor\n"
-                              "%zu boundary loops, %zu segments\n"
-                              "Time: voxels %.0f ms, floor %.0f ms, outline %.0f ms, Voronoi %.0f ms, graph %.0f ms",
-                              ecmMap->vertices.size(), ecmMap->edges.size(), s.gridWidth, s.gridHeight, s.cellSize,
-                              s.walkableCells, s.boundaryLoops, s.boundarySegments, s.rasterizeMs, s.floorMs,
-                              s.contourMs, s.voronoiMs, s.graphMs);
-                ecmInfo = text;
-                std::printf("ECM: %s\n", ecmInfo.c_str());
+                if (!ecmCache || ecmCache->scene().areaNumbers() != preparedCache->scene().areaNumbers())
+                    areaWeights.assign(preparedCache->scene().areaNumbers().size(), 1);
+                pendingEcm = {};
+                ecmCache = std::move(preparedCache);
+                ecmMap.reset();
+                pendingEcm = ecmCache->request(areaWeights);
+                rtx.setOverlay("");
+                rtx.setAreaMarkersVisible(showAreaMeshes);
                 error.clear();
             }
             catch (const std::exception &e)
@@ -617,14 +648,60 @@ int run(const Options &options)
             actions.loading = false;
             updateOverlay = false;
         }
+        if (!clearEcm && pendingEcm.valid() && pendingEcm.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
+            try
+            {
+                ecmMap = *pendingEcm.get(); // keep display changes separate from immutable cached maps
+                ecmMap->settings.actorRadius = ecmSettings.actorRadius;
+                const auto &s = ecmMap->stats;
+                const auto &prep = ecmCache->scene().stats();
+                char text[512];
+                std::snprintf(text, sizeof(text),
+                    "%zu vertices, %zu edges\n%d x %d cells of %.3f m, %zu on the floor\n"
+                    "%zu boundary loops, %zu segments\n"
+                    "Prepare: voxels %.0f ms, floor %.0f ms, areas %.0f ms\n"
+                    "Variant: mask %.1f ms, outline %.1f ms, Voronoi %.1f ms, graph %.1f ms",
+                    ecmMap->vertices.size(), ecmMap->edges.size(), s.gridWidth, s.gridHeight, s.cellSize,
+                    s.walkableCells, s.boundaryLoops, s.boundarySegments, prep.rasterizeMs, prep.floorMs,
+                    prep.areaRasterizeMs, s.maskMs, s.contourMs, s.voronoiMs, s.graphMs);
+                ecmInfo = text;
+                std::printf("ECM: %s\n", ecmInfo.c_str());
+                updateOverlay = true;
+                error.clear();
+            }
+            catch (const std::exception &e)
+            {
+                error = e.what();
+            }
+            pendingEcm = {};
+        }
         if ((clearEcm || updateOverlay) && rtx.loaded())
         {
             if (clearEcm)
+            {
+                pendingEcm = {};
                 ecmMap.reset();
+                ecmCache.reset();
+                areaWeights.clear();
+            }
             clearEcm = updateOverlay = false;
             try
             {
                 rtx.setOverlay(ecmMap ? ecm_ovstage::ecmOverlayLayer(*ecmMap, ecmDisplay, rtx.overlayRoot()) : "");
+                rtx.setAreaMarkersVisible(showAreaMeshes || !ecmCache);
+            }
+            catch (const std::exception &e)
+            {
+                error = e.what();
+            }
+        }
+        if (updateAreaMarkers && rtx.loaded())
+        {
+            updateAreaMarkers = false;
+            try
+            {
+                rtx.setAreaMarkersVisible(showAreaMeshes || !ecmCache);
             }
             catch (const std::exception &e)
             {
@@ -651,8 +728,13 @@ int run(const Options &options)
                                         rtx.render(camera, rw, rh, renderProgress);
                                     });
                 presentLoadedFrame = true;
-                // The overlay belonged to the previous stage.
+                // Discard pending results and prepared data belonging to the previous stage.
+                pendingEcm = {};
+                ecmCache.reset();
+                areaWeights.clear();
                 ecmMap.reset();
+                showAreaMeshes = false;
+                updateAreaMarkers = false;
                 if (options.topView)
                     topView();
                 error.clear();

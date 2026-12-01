@@ -3,6 +3,7 @@
 #include <boost/polygon/voronoi_builder.hpp>
 #include <boost/polygon/voronoi_diagram.hpp>
 #include <cmath>
+#include <chrono>
 #include <unordered_map>
 
 namespace ecm::detail
@@ -158,6 +159,8 @@ void reverse(std::vector<AxisSample> &samples)
 
 MedialAxis computeMedialAxis(const std::vector<Loop> &loops, double spacing)
 {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
     MedialAxis result;
     Extractor extractor(loops);
     if (extractor.segments.empty())
@@ -167,6 +170,8 @@ MedialAxis computeMedialAxis(const std::vector<Loop> &loops, double spacing)
         builder.insert_segment(s.a.x, s.a.y, s.b.x, s.b.y);
     Diagram diagram;
     builder.construct(&diagram);
+    const auto constructed = Clock::now();
+    result.diagramMs = std::chrono::duration<double, std::milli>(constructed - start).count();
     result.voronoiEdges = diagram.num_edges() / 2;
 
     // Raw medial-axis edges between Voronoi vertices.
@@ -259,6 +264,7 @@ MedialAxis computeMedialAxis(const std::vector<Loop> &loops, double spacing)
     for (uint32_t e = 0; e < raw.size(); ++e)
         if (!used[e])
             walk(raw[e].from, e);
+    result.extractionMs = std::chrono::duration<double, std::milli>(Clock::now() - constructed).count();
     return result;
 }
 } // namespace ecm::detail

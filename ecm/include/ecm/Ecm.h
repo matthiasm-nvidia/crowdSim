@@ -5,6 +5,8 @@
 // boundary polygons -> segment Voronoi diagram -> medial axis annotated with clearance and the
 // closest obstacle points on either side. Nothing here depends on USD or the viewer.
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,6 +28,13 @@ struct TriangleMesh
 {
     std::vector<Vec3> vertices;
     std::vector<uint32_t> indices; // three per triangle
+};
+
+// Semantic area marker in world space, never physical geometry.
+struct Area
+{
+    int32_t number = 0;
+    TriangleMesh mesh;
 };
 
 struct BuildSettings
@@ -79,6 +88,9 @@ struct BuildStats
     std::size_t voronoiEdges = 0;
     double floorHeight = 0; // stage units, median of the selected floor
     double rasterizeMs = 0, floorMs = 0, contourMs = 0, voronoiMs = 0, graphMs = 0;
+    // Subtimings of voronoiMs: site setup/diagram construction, then medial-axis extraction/sampling.
+    double voronoiDiagramMs = 0, medialAxisMs = 0;
+    double areaRasterizeMs = 0, maskMs = 0;
 };
 
 struct Map
@@ -89,12 +101,66 @@ struct Map
     std::vector<std::vector<Vec3>> boundary;
     BuildStats stats;
     BuildSettings settings;
+    // Semantic markers and the forbidden IDs used to construct this map.
+    std::vector<Area> areas;
+    std::vector<int32_t> forbiddenAreas;
     bool empty() const
     {
         return edges.empty();
     }
 };
 
+namespace detail
+{
+struct PreparedData;
+}
+
+// Immutable, shareable floor heights/walkability and sparse area-cell membership.
+// Recreate when geometry, areas, height, slope, step, units, or grid settings change.
+class PreparedScene
+{
+  public:
+    PreparedScene() = default;
+    explicit operator bool() const { return bool(data_); }
+    const std::vector<int32_t> &areaNumbers() const; // sorted, unique IDs: the order of actor weights
+    const BuildSettings &settings() const;
+    const BuildStats &stats() const; // one-time preprocessing costs
+
+  private:
+    std::shared_ptr<const detail::PreparedData> data_;
+    friend PreparedScene prepare(const TriangleMesh &, const BuildSettings &, const std::vector<Area> &);
+    friend Map build(const PreparedScene &, const std::vector<double> &);
+};
+
+PreparedScene prepare(const TriangleMesh &mesh, const BuildSettings &settings, const std::vector<Area> &areas = {});
+// Exactly one finite weight per areaNumbers(): -1 (forbidden) or >= 1 (allowed).
+// Positive costs do not change geometry; the caller retains them for future path searches.
+// Keeps all remaining connected components. A completely blocked floor returns an empty Map.
+Map build(const PreparedScene &scene, const std::vector<double> &areaWeights);
+
+// One worker builds only requested permission variants. Repeated requests, including those
+// still pending, share a future. Positive weights share an ECM when their forbidden IDs match.
+// request() never waits for construction; future.get() can block and should only be used once
+// ready on a simulation thread. Destruction cancels queued jobs and joins the current build.
+class MapCache
+{
+  public:
+    using Result = std::shared_ptr<const Map>;
+    using Future = std::shared_future<Result>;
+    explicit MapCache(PreparedScene scene);
+    ~MapCache();
+    MapCache(const MapCache &) = delete;
+    MapCache &operator=(const MapCache &) = delete;
+    Future request(const std::vector<double> &areaWeights);
+    const PreparedScene &scene() const;
+    std::size_t size() const; // cached + pending variants
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // Throws std::invalid_argument for bad settings and std::runtime_error when no floor is found.
-Map build(const TriangleMesh &mesh, const BuildSettings &settings);
+// Convenience: preprocess and build the all-allowed variant synchronously.
+Map build(const TriangleMesh &mesh, const BuildSettings &settings, const std::vector<Area> &areas = {});
 } // namespace ecm

@@ -13,10 +13,13 @@ option(ECM_BUILD_TESTS "Build the ECM unit tests" ${ECM_TOP_LEVEL})
 
 add_library(ecm STATIC
     src/Ecm.cpp
+    src/MapCache.cpp
     src/Heightfield.cpp
     src/Contours.cpp
     src/MedialAxis.cpp)
 add_library(ecm::ecm ALIAS ecm)
+find_package(Threads REQUIRED)
+target_link_libraries(ecm PUBLIC Threads::Threads)
 target_compile_features(ecm PUBLIC cxx_std_17)
 target_include_directories(ecm PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(ecm SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/boost_voronoi/include")
@@ -31,4 +34,7 @@ if(ECM_BUILD_TESTS)
     add_executable(ecm_tests tests/ecm_tests.cpp)
     target_link_libraries(ecm_tests PRIVATE ecm::ecm)
     add_test(NAME ecm COMMAND ecm_tests)
+    add_executable(area_ecm_tests tests/area_ecm_tests.cpp)
+    target_link_libraries(area_ecm_tests PRIVATE ecm::ecm)
+    add_test(NAME area_ecm COMMAND area_ecm_tests)
 endif()

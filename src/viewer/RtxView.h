@@ -50,6 +50,9 @@ class RtxView
     std::string overlayRoot() const;
     // Replaces the overlay layer (USDA text referenced onto the stage); empty removes it.
     void setOverlay(const std::string &layer);
+    // Runtime-only marker visibility. Showing restores each marker's authored visibility.
+    // USD data and semantic area extraction are unaffected.
+    void setAreaMarkersVisible(bool visible);
 
   private:
     struct Impl;

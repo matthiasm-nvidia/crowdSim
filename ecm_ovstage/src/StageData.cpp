@@ -245,10 +245,17 @@ Snapshot read(ovstage_instance_t *stage, ovstage_ordinal_t ordinal, const std::v
                             {
                                 const auto token = valueAt<ovx_token_t>(t, group.is_array ? 0 : row, 0);
                                 ovx_string_t valueText{};
-                                if (token)
+                                // Tokens and prim-path IDs share uint64 storage. Rendering
+                                // instance references use path IDs, not attribute tokens.
+                                if (token && (group.semantic == OVSTAGE_SEMANTIC_RELATIONSHIP_PATH_ID ||
+                                              lookup.at(group.attribute) == "_protoPath"))
+                                    value.token = pathText(dict, token);
+                                else if (token)
+                                {
                                     dictionaryCheck(
                                         dict, path_dictionary_get_strings_from_tokens(dict, &token, 1, &valueText));
-                                value.token = text(valueText);
+                                    value.token = text(valueText);
+                                }
                             }
                         }
                         else

@@ -24,8 +24,13 @@ struct BoundaryResult
 };
 
 // `mask` (width * height, nonzero = free) is cleaned in place: diagonal-only contacts are
-// removed so no two boundary loops touch, and only the largest 4-connected component is kept.
+// removed so no two boundary loops touch. largestOnly=false preserves every component
+// when forbidden areas divide the already-selected physical floor.
 // Loops are simplified with Douglas-Peucker (tolerance in cells) without introducing any
-// intersection between boundary segments.
-BoundaryResult extractBoundary(std::vector<uint8_t> &mask, int width, int height, double tolerance);
+// intersection between boundary segments. If supplied, simplificationMask has the same
+// dimensions: zeros must stay blocked, preventing shortcuts through forbidden footprints.
+// Unsafe shortcuts use an outward-only simplifier within the same tolerance, avoiding
+// stair-step medial-axis branches while conservatively removing a little free space.
+BoundaryResult extractBoundary(std::vector<uint8_t> &mask, int width, int height, double tolerance,
+                               bool largestOnly = true, const std::vector<uint8_t> *simplificationMask = nullptr);
 } // namespace ecm::detail

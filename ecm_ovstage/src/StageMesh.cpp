@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -165,7 +166,7 @@ StageTriangles extractStageTriangles(ovstage_instance_t *stageInstance, ovstage_
         stage::read(stageInstance, ordinal,
                     {"usd-prim-type", "points", "faceVertexCounts", "faceVertexIndices", "omni:fabric:worldMatrix",
                      "visibility", "purpose", "size", "radius", "height", "axis", "usd-metadata:upAxis",
-                     "usd-metadata:metersPerUnit"});
+                     "usd-metadata:metersPerUnit", "areaNr", "userProperties:areaNr", "_protoPath"});
 
     // The prototype whose subtree contains a path ("" for the composed scene), and inherited
     // invisibility or guide purpose up to that owner.
@@ -196,10 +197,38 @@ StageTriangles extractStageTriangles(ovstage_instance_t *stageInstance, ovstage_
         return m;
     };
 
+    struct AreaTag
+    {
+        bool marked = false;
+        int32_t number = 0;
+    };
+    const auto areaAt = [&](const std::string &path, const std::string &stop = std::string()) {
+        for (auto p = path; !p.empty() && p != stop; p = parent(p))
+        {
+            const auto found = snapshot.find(p);
+            if (found == snapshot.end())
+                continue;
+            auto area = found->second.find("areaNr");
+            if (area == found->second.end())
+                area = found->second.find("userProperties:areaNr");
+            if (area == found->second.end())
+                continue;
+            const auto &values = area->second.numbers;
+            if (values.size() != 1 || !std::isfinite(values[0]) || std::trunc(values[0]) != values[0] ||
+                values[0] < std::numeric_limits<int32_t>::min() || values[0] > std::numeric_limits<int32_t>::max())
+                throw std::runtime_error("areaNr must be a single 32-bit integer on prim " + p);
+            return AreaTag{true, static_cast<int32_t>(values[0])};
+        }
+        return AreaTag{};
+    };
+
     struct Gprim
     {
         const std::string *path;
         Local local;
+        bool isMesh = false;
+        bool visible = true;
+        AreaTag area;
     };
     std::map<std::string, std::vector<Gprim>> gprims;                 // owner -> geometry
     std::map<std::string, std::vector<const std::string *>> instances; // owner -> instance roots
@@ -219,20 +248,40 @@ StageTriangles extractStageTriangles(ovstage_instance_t *stageInstance, ovstage_
         const auto type = prim.find("usd-prim-type");
         if (type == prim.end())
             continue;
-        Local local = type->second.token == "Mesh" ? mesh(prim) : primitive(type->second.token, prim);
+        // Rendering instances refer to a separate prototype containing the point arrays.
+        // The raw USD prototype instead retains selected custom properties.
+        const stage::Prim *geometry = &prim;
+        const bool rendererInstance = type->second.token == "MeshInstance";
+        if (rendererInstance)
+        {
+            const auto reference = prim.find("_protoPath");
+            if (reference == prim.end())
+                throw std::runtime_error("Missing prototype reference for mesh instance " + path);
+            const auto source = snapshot.find(reference->second.token);
+            if (source == snapshot.end())
+                throw std::runtime_error("Missing prototype geometry for mesh instance " + path);
+            geometry = &source->second;
+        }
+        const bool isMesh = type->second.token == "Mesh" || rendererInstance;
+        auto area = isMesh ? areaAt(path) : AreaTag{};
+        if (rendererInstance)
+            for (auto p = parent(path); !p.empty(); p = parent(p))
+                if (const auto instance = prototypeOf.find(p); instance != prototypeOf.end())
+                {
+                    // The instance root already has composed root opinions. Only child
+                    // prototype properties can override those more local instance values.
+                    const auto original = areaAt(instance->second + path.substr(p.size()), instance->second);
+                    if (original.marked)
+                        area = original;
+                    break;
+                }
+        Local local = isMesh ? mesh(*geometry) : primitive(type->second.token, prim);
         if (local.triangles.empty())
             continue;
-        if (hidden(path))
-        {
-            ++result.hidden;
-            continue;
-        }
-        (type->second.token == "Mesh" ? result.meshes : result.primitives)++;
-        gprims[owner(path)].push_back({&path, std::move(local)});
+        gprims[owner(path)].push_back({&path, std::move(local), isMesh, !hidden(path), area});
     }
 
-    auto &out = result.mesh;
-    const auto emit = [&](const Local &local, const Matrix &m) {
+    const auto emit = [](ecm::TriangleMesh &out, const Local &local, const Matrix &m) {
         const uint32_t base = uint32_t(out.vertices.size());
         for (const auto &[x, y, z] : local.points)
             out.vertices.push_back({x * m[0] + y * m[4] + z * m[8] + m[12], x * m[1] + y * m[5] + z * m[9] + m[13],
@@ -242,23 +291,42 @@ StageTriangles extractStageTriangles(ovstage_instance_t *stageInstance, ovstage_
     };
     // Prototype prims carry transforms relative to their prototype root; an instance root's
     // world matrix places the prototype. Nested instances compose recursively.
-    std::function<void(const std::string &, const Matrix &, int)> place = [&](const std::string &root,
-                                                                              const Matrix &placement, int depth) {
+    std::function<void(const std::string &, const Matrix &, int, bool, AreaTag)> place =
+        [&](const std::string &root, const Matrix &placement, int depth, bool visible, AreaTag inheritedArea) {
         if (depth > 32)
             throw std::runtime_error("Instancing is nested too deeply.");
         if (const auto found = gprims.find(root); found != gprims.end())
             for (const auto &g : found->second)
-                emit(g.local, multiply(matrix(snapshot.at(*g.path)), placement));
+            {
+                const auto world = multiply(matrix(snapshot.at(*g.path)), placement);
+                const auto tag = g.area.marked ? g.area : inheritedArea;
+                if (g.isMesh && tag.marked)
+                {
+                    ecm::Area area;
+                    area.number = tag.number;
+                    emit(area.mesh, g.local, world);
+                    result.areas.push_back(std::move(area));
+                }
+                else if (visible && g.visible)
+                {
+                    emit(result.mesh, g.local, world);
+                    (g.isMesh ? result.meshes : result.primitives)++;
+                }
+                else
+                    ++result.hidden;
+            }
         if (const auto found = instances.find(root); found != instances.end())
             for (const auto *instance : found->second)
             {
-                if (hidden(*instance))
-                    continue;
-                ++result.instances;
-                place(prototypeOf.at(*instance), multiply(matrix(snapshot.at(*instance)), placement), depth + 1);
+                const bool instanceVisible = visible && !hidden(*instance);
+                if (instanceVisible)
+                    ++result.instances;
+                const auto tag = areaAt(*instance);
+                place(prototypeOf.at(*instance), multiply(matrix(snapshot.at(*instance)), placement), depth + 1,
+                      instanceVisible, tag.marked ? tag : inheritedArea);
             }
     };
-    place("", identity, 0);
+    place("", identity, 0, true, {});
     return result;
 }
 } // namespace ecm_ovstage

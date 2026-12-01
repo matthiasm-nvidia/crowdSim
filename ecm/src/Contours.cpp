@@ -1,6 +1,7 @@
 #include "Contours.h"
 #include <algorithm>
 #include <cmath>
+#include <queue>
 #include <stdexcept>
 
 namespace ecm::detail
@@ -202,6 +203,71 @@ Loop simplify(const Loop &loop, double tolerance)
     return result;
 }
 
+// Simplify toward blocked space's exterior: deleting a left turn removes only free
+// space (all contours have free space on the left). Unlike Douglas-Peucker shortcuts,
+// these supporting chords cannot shave a corner off a forbidden footprint. Bound
+// each replacement against its entire original arc, so errors never accumulate.
+Loop simplifyOutward(const Loop &loop, double tolerance)
+{
+    const std::size_t n = loop.size();
+    if (tolerance <= 0 || n <= 4)
+        return loop;
+    std::vector<std::size_t> previous(n), next(n);
+    std::vector<uint8_t> alive(n, 1);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        previous[i] = (i + n - 1) % n;
+        next[i] = (i + 1) % n;
+    }
+    struct Candidate
+    {
+        double error;
+        std::size_t vertex, before, after;
+        bool operator<(const Candidate &other) const
+        {
+            return error != other.error ? error > other.error : vertex > other.vertex;
+        }
+    };
+    std::priority_queue<Candidate> candidates;
+    const double limit = tolerance * tolerance;
+    const auto enqueue = [&](std::size_t i) {
+        const auto a = previous[i], b = next[i];
+        if (cross(loop[a], loop[i], loop[b]) < 0)
+            return;
+        double error = 0;
+        for (auto p = (a + 1) % n; p != b; p = (p + 1) % n)
+        {
+            error = std::max(error, segmentDistance2(loop[p], loop[a], loop[b]));
+            if (error > limit)
+                return;
+        }
+        candidates.push({error, i, a, b});
+    };
+    for (std::size_t i = 0; i < n; ++i)
+        enqueue(i);
+    auto remaining = n;
+    while (remaining > 3 && !candidates.empty())
+    {
+        const auto candidate = candidates.top();
+        candidates.pop();
+        const auto i = candidate.vertex, a = candidate.before, b = candidate.after;
+        if (!alive[i] || previous[i] != a || next[i] != b)
+            continue;
+        alive[i] = 0;
+        next[a] = b;
+        previous[b] = a;
+        --remaining;
+        enqueue(a);
+        enqueue(b);
+    }
+    Loop result;
+    for (std::size_t i = 0; i < n; ++i)
+        if (alive[i])
+            result.push_back(loop[i]);
+    const auto before = area2(loop), after = area2(result);
+    return after == 0 || (before > 0) != (after > 0) ? loop : result;
+}
+
 bool onSegment(IPoint p, IPoint a, IPoint b)
 {
     return std::min(a.x, b.x) <= p.x && p.x <= std::max(a.x, b.x) && std::min(a.y, b.y) <= p.y &&
@@ -217,9 +283,55 @@ bool touches(IPoint a, IPoint b, IPoint c, IPoint d)
            (d4 == 0 && onSegment(b, c, d));
 }
 
+// Whether a candidate shortcut enters any blocked cell interior. Scan the cells crossed
+// by its x-slabs, rather than its entire bounding rectangle. For grid-aligned edges,
+// check the free-space side too: a shortcut across a notch can otherwise fill it in.
+bool crossesBlocked(IPoint a, IPoint b, const std::vector<uint8_t> &mask, int width, int height)
+{
+    const auto free = [&](int x, int y) {
+        return x >= 0 && y >= 0 && x < width && y < height && mask[std::size_t(y) * width + x];
+    };
+    if (a.x == b.x)
+    {
+        const int x = b.y > a.y ? a.x - 1 : a.x;
+        for (int y = std::min(a.y, b.y); y < std::max(a.y, b.y); ++y)
+            if (!free(x, y))
+                return true;
+        return false;
+    }
+    if (a.y == b.y)
+    {
+        const int y = b.x > a.x ? a.y : a.y - 1;
+        for (int x = std::min(a.x, b.x); x < std::max(a.x, b.x); ++x)
+            if (!free(x, y))
+                return true;
+        return false;
+    }
+    const double dx = double(b.x) - a.x, dy = double(b.y) - a.y;
+    const int begin = std::max(0, std::min(a.x, b.x));
+    const int end = std::min(width, std::max(a.x, b.x));
+    constexpr double epsilon = 1e-9;
+    for (int x = begin; x < end; ++x)
+    {
+        double t0 = (x - a.x) / dx, t1 = (x + 1.0 - a.x) / dx;
+        if (t0 > t1)
+            std::swap(t0, t1);
+        t0 = std::max(0.0, t0);
+        t1 = std::min(1.0, t1);
+        const double y0 = a.y + t0 * dy, y1 = a.y + t1 * dy;
+        const int lo = std::max(0, int(std::floor(std::min(y0, y1) + epsilon)));
+        const int hi = std::min(height - 1, int(std::ceil(std::max(y0, y1) - epsilon)) - 1);
+        for (int y = lo; y <= hi; ++y)
+            if (!mask[std::size_t(y) * width + x])
+                return true;
+    }
+    return false;
+}
+
 // Marks every loop that has a segment touching a non-adjacent segment, or folding back on
 // its neighbour.
-std::vector<uint8_t> findInvalidLoops(const std::vector<Loop> &loops, int width, int height)
+std::vector<uint8_t> findInvalidLoops(const std::vector<Loop> &loops, int width, int height,
+                                    const std::vector<uint8_t> *mask)
 {
     struct Segment
     {
@@ -245,6 +357,10 @@ std::vector<uint8_t> findInvalidLoops(const std::vector<Loop> &loops, int width,
                 buckets[std::size_t(y) * bw + x].push_back(s);
     }
     std::vector<uint8_t> invalid(loops.size(), 0);
+    if (mask)
+        for (const auto &segment : segments)
+            if (!invalid[segment.loop] && crossesBlocked(segment.a, segment.b, *mask, width, height))
+                invalid[segment.loop] = 1;
     for (const auto &list : buckets)
         for (std::size_t i = 0; i < list.size(); ++i)
             for (std::size_t j = i + 1; j < list.size(); ++j)
@@ -274,11 +390,13 @@ std::vector<uint8_t> findInvalidLoops(const std::vector<Loop> &loops, int width,
 }
 } // namespace
 
-BoundaryResult extractBoundary(std::vector<uint8_t> &mask, int width, int height, double tolerance)
+BoundaryResult extractBoundary(std::vector<uint8_t> &mask, int width, int height, double tolerance, bool largestOnly,
+                               const std::vector<uint8_t> *simplificationMask)
 {
     BoundaryResult result;
     removeDiagonalContacts(mask, width, height);
-    result.freeCells = keepLargestComponent(mask, width, height);
+    result.freeCells = largestOnly ? keepLargestComponent(mask, width, height)
+                                  : std::count_if(mask.begin(), mask.end(), [](uint8_t cell) { return cell != 0; });
     if (!result.freeCells)
         return result;
     const auto raw = traceLoops(mask, width, height);
@@ -294,11 +412,19 @@ BoundaryResult extractBoundary(std::vector<uint8_t> &mask, int width, int height
             if (pending[i])
             {
                 result.loops[i] = simplify(raw[i], loopTolerance[i]);
+                if (simplificationMask)
+                    for (std::size_t j = 0; j < result.loops[i].size(); ++j)
+                        if (crossesBlocked(result.loops[i][j], result.loops[i][(j + 1) % result.loops[i].size()],
+                                           *simplificationMask, width, height))
+                        {
+                            result.loops[i] = simplifyOutward(raw[i], loopTolerance[i]);
+                            break;
+                        }
                 any = true;
             }
         if (!any)
             break;
-        const auto invalid = findInvalidLoops(result.loops, width, height);
+        const auto invalid = findInvalidLoops(result.loops, width, height, simplificationMask);
         bool unresolved = false;
         for (std::size_t i = 0; i < raw.size(); ++i)
         {

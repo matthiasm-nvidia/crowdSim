@@ -25,7 +25,7 @@ ovx_primpath_t pathHandle(ovstage_instance_t *stage, const std::string &path);
 std::vector<std::string> prototypeRoots(ovstage_instance_t *stage);
 std::vector<std::string> instanceRoots(ovstage_instance_t *stage, const std::string &prototypeRoot);
 
-// One attribute value: numbers (lanes and array elements flattened) or a token.
+// One attribute value: numbers (lanes and array elements flattened), or token/path text.
 struct Value
 {
     std::vector<double> numbers;

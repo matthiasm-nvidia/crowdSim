@@ -39,6 +39,15 @@ endforeach()
 # ovstage adapter: stage triangles in, overlay layers out. Uses the ovstage found above.
 add_subdirectory(ecm_ovstage)
 
+option(CROWDSIM_BUILD_PROFILER "Build the CPU-only USD ECM profiler" OFF)
+if(CROWDSIM_BUILD_PROFILER)
+    add_executable(ecm_profile tools/ecm_profile.cpp)
+    target_link_libraries(ecm_profile PRIVATE ecm_ovstage::ecm_ovstage)
+    target_include_directories(ecm_profile PRIVATE ecm/src)
+    target_compile_definitions(ecm_profile PRIVATE
+        ECM_PROFILE_OVSTAGE_BIN="${PROJECT_SOURCE_DIR}/deps/ovstage/bin")
+endif()
+
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)

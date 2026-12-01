@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <ovrtx/ovrtx.h>
 #include <ovrtx/ovrtx_config.h>
 #include <ovstage/ovstage.h>
@@ -128,6 +129,9 @@ struct Scene
     std::optional<StageCamera> initialCamera;
     std::string path;
     stage::ReferencedLayer overlay;
+    bool areaMarkersVisible = true;
+    bool areaVisibilityCached = false;
+    std::map<std::string, std::string> areaVisibility;
     ~Scene()
     {
         if (stage)
@@ -180,6 +184,47 @@ struct Scene
         ovx_string_or_token_t attribute{};
         attribute.string = lit(name);
         stageWait(stage, ovstage_write_attribute(stage, query, attribute, ordinal, payload, OVSTAGE_PRIM_MODE_UPSERT));
+    }
+    void cacheAreaVisibility()
+    {
+        if (areaVisibilityCached)
+            return;
+        const auto snapshot = stage::read(stage, ordinal, {"areaNr", "userProperties:areaNr", "visibility"});
+        for (const auto &[primPath, prim] : snapshot)
+            if (prim.count("areaNr") || prim.count("userProperties:areaNr"))
+            {
+                const auto visibility = prim.find("visibility");
+                areaVisibility[primPath] = visibility == prim.end() || visibility->second.token.empty()
+                                               ? "inherited"
+                                               : visibility->second.token;
+            }
+        areaVisibilityCached = true;
+    }
+    void writeAreaVisibility()
+    {
+        auto *dictionary = ovstage_get_path_dictionary(stage);
+        for (const auto &[primPath, original] : areaVisibility)
+        {
+            const auto name = lit(areaMarkersVisible ? original.c_str() : "invisible");
+            ovx_token_t visibility{};
+            const auto result = path_dictionary_create_tokens_from_strings(dictionary, &name, 1, &visibility);
+            if (result.status != OVX_API_SUCCESS)
+            {
+                path_dictionary_release_error(dictionary, result.error);
+                throw std::runtime_error("Could not create marker visibility token.");
+            }
+            const auto handle = query(primPath.c_str());
+            try
+            {
+                write(handle, "visibility", &visibility, kDLUInt, 64, 1, OVSTAGE_SEMANTIC_TOKEN_ID);
+            }
+            catch (...)
+            {
+                stageWait(stage, ovstage_release_query(stage, handle));
+                throw;
+            }
+            stageWait(stage, ovstage_release_query(stage, handle));
+        }
     }
 };
 
@@ -386,10 +431,12 @@ void RtxView::load(const std::string &path, int width, int height, const LoadPro
     ovstage_population_desc_t population{};
     population.domains = OVSTAGE_POPULATION_DOMAIN_RENDERING;
     // RENDERING already supplies geometry. Adding it to this SDK's explicit
-    // selectors interferes with rendering-owned state; keep these camera-only.
+    // selectors interferes with rendering-owned state; select only extra attributes here.
     std::vector<ovx_string_t> properties;
     for (const auto *name : cameraAttributeNames)
         properties.push_back(lit(name));
+    properties.push_back(lit("areaNr"));
+    properties.push_back(lit("userProperties:areaNr"));
     const ovx_string_t primMetadata[] = {lit("instanceable")};
     const ovx_string_t propertyMetadata[] = {lit("interpolation"), lit("bindMaterialAs")};
     ovstage_population_selector_t selector{};
@@ -657,12 +704,33 @@ void RtxView::setOverlay(const std::string &layer)
     if (!loaded())
         return;
     Scene &scene = *impl->scene;
+    scene.cacheAreaVisibility();
     scene.overlay.replace(scene.stage, ++scene.ordinal, layer);
+    // USD population can restore authored visibility when replacing the overlay.
+    scene.writeAreaVisibility();
     scene.seal();
     stage::hierarchy(scene.stage, scene.ordinal);
     rtxWait(impl->renderer, ovrtx_update_from_stage(impl->renderer, scene.ordinal));
     // Applying USD changes restores the viewer camera's authored values; rewrite ours next frame.
     impl->lastCamera = {};
     impl->lastLens = {};
+}
+
+void RtxView::setAreaMarkersVisible(bool visible)
+{
+    if (!loaded())
+        return;
+    Scene &scene = *impl->scene;
+    scene.cacheAreaVisibility();
+    if (scene.areaMarkersVisible == visible)
+        return;
+    scene.areaMarkersVisible = visible;
+    if (scene.areaVisibility.empty())
+        return;
+    ++scene.ordinal;
+    scene.writeAreaVisibility();
+    scene.seal();
+    stage::hierarchy(scene.stage, scene.ordinal);
+    rtxWait(impl->renderer, ovrtx_update_from_stage(impl->renderer, scene.ordinal));
 }
 } // namespace viewer
