@@ -78,4 +78,16 @@ void Camera::zoom(float amount)
     else
         pos += forward * (speed * amount);
 }
+
+Ray Camera::ray(float x, float y, float aspect) const
+{
+    if (orthographic)
+        return {pos + right * ((0.5f * x * aspect + horizontalOffset) * orthographicHeight) +
+                          up * ((0.5f * y + verticalOffset) * orthographicHeight), forward};
+    const float scale = std::tan(fov * pi / 360);
+    Vec3 direction = forward + right * ((x * aspect + 2 * horizontalOffset) * scale) +
+                               up * ((y + 2 * verticalOffset) * scale);
+    direction.normalize();
+    return {pos, direction};
+}
 } // namespace viewer

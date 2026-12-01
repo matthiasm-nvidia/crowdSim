@@ -202,6 +202,72 @@ PreparedScene prepare(const TriangleMesh &mesh, const BuildSettings &settings, c
     return scene;
 }
 
+bool raycastFloor(const PreparedScene &scene, const Vec3 &origin, const Vec3 &direction, Vec3 &hit)
+{
+    hit = {};
+    const auto finite = [](Vec3 p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
+    if (!scene || !finite(origin) || !finite(direction))
+        return false;
+    const auto &data = *scene.data_;
+    const auto &grid = data.grid;
+    auto o = toPlane(origin, data.settings.up), d = toPlane(direction, data.settings.up);
+    const double length = std::hypot(std::hypot(d.x, d.y), d.z);
+    if (!(length > 0) || !std::isfinite(length))
+        return false;
+    d = {d.x / length, d.y / length, d.z / length};
+    if (std::abs(d.z) < 1e-15)
+        return false; // no unique intersection with horizontal cell surfaces
+    double enter = 0, leave = INFINITY;
+    const auto slab = [&](double p, double v, double lo, double hi) {
+        if (v == 0)
+            return p >= lo && p <= hi;
+        double a = (lo - p) / v, b = (hi - p) / v;
+        if (a > b) std::swap(a, b);
+        enter = std::max(enter, a);
+        leave = std::min(leave, b);
+        return enter <= leave;
+    };
+    if (!slab(o.x, d.x, grid.originU, grid.originU + grid.width * grid.cellSize) ||
+        !slab(o.y, d.y, grid.originV, grid.originV + grid.height * grid.cellSize))
+        return false;
+    if (!std::isfinite(enter))
+        return false;
+    const auto cell = [&](double p, double v, double base, int count) {
+        const double coordinate = (p - base) / grid.cellSize;
+        return std::clamp(int(std::floor(std::nextafter(coordinate, v < 0 ? -INFINITY : INFINITY))), 0, count - 1);
+    };
+    int x = cell(o.x + enter * d.x, d.x, grid.originU, grid.width);
+    int y = cell(o.y + enter * d.y, d.y, grid.originV, grid.height);
+    const int stepX = d.x > 0 ? 1 : d.x < 0 ? -1 : 0;
+    const int stepY = d.y > 0 ? 1 : d.y < 0 ? -1 : 0;
+    double nextX = stepX ? (grid.originU + (x + (stepX > 0)) * grid.cellSize - o.x) / d.x : INFINITY;
+    double nextY = stepY ? (grid.originV + (y + (stepY > 0)) * grid.cellSize - o.y) / d.y : INFINITY;
+    const double deltaX = stepX ? grid.cellSize / std::abs(d.x) : INFINITY;
+    const double deltaY = stepY ? grid.cellSize / std::abs(d.y) : INFINITY;
+    double current = enter;
+    while (x >= 0 && y >= 0 && x < grid.width && y < grid.height && current <= leave)
+    {
+        const double end = std::min({nextX, nextY, leave});
+        if (grid.walkable(x, y))
+        {
+            const double height = grid.floor[std::size_t(y) * grid.width + x];
+            const double t = (height - o.z) / d.z;
+            if (std::isfinite(t) && t >= 0 && t >= current - 1e-9 && t <= end + 1e-9)
+            {
+                hit = fromPlane(o.x + t * d.x, o.y + t * d.y, height, data.settings.up);
+                return true;
+            }
+        }
+        if (!std::isfinite(end) || end >= leave)
+            break;
+        current = end;
+        const bool advanceX = nextX <= nextY, advanceY = nextY <= nextX;
+        if (advanceX) { x += stepX; nextX += deltaX; }
+        if (advanceY) { y += stepY; nextY += deltaY; }
+    }
+    return false;
+}
+
 Map build(const PreparedScene &scene, const std::vector<double> &areaWeights)
 {
     const auto key = detail::permissionKey(scene, areaWeights);
@@ -209,6 +275,7 @@ Map build(const PreparedScene &scene, const std::vector<double> &areaWeights)
     const auto &settings = data.settings;
     const auto &grid = data.grid;
     Map map;
+    map.prepared_ = scene.data_;
     map.settings = settings;
     map.areas = data.areas;
     auto &stats = map.stats;

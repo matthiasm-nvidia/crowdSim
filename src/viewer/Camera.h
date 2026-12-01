@@ -53,6 +53,11 @@ struct Vec3
     }
 };
 
+struct Ray
+{
+    Vec3 origin, direction;
+};
+
 // Orbit/fly controls adapted from fbik; no physics math or OpenGL state required.
 class Camera
 {
@@ -64,6 +69,9 @@ class Camera
     void look(float dx, float dy);
     void pan(float dx, float dy, float scale);
     void zoom(float amount);
+    // Image coordinates: x=-1 left, x=1 right, y=-1 bottom, y=1 top.
+    // Matches RtxView's vertical FOV, aspect, aperture offsets and orthographic lens.
+    Ray ray(float x, float y, float aspect) const;
 
     Vec3 pos{6, 4, 6}, forward{0, 0, -1}, right{1, 0, 0}, up{0, 1, 0};
     Vec3 orbitUp{0, 1, 0};

@@ -356,6 +356,12 @@ int run(const Options &options)
     // Explicit corridor map.
     ecm::BuildSettings ecmSettings;
     std::optional<ecm::Map> ecmMap;
+    std::optional<ecm::Path> ecmPath;
+    ecm::Vec3 pathStart{}, pathGoal{};
+    double pathSpacing = 0.1;
+    bool computePath = false, showPath = true, pathEndpointsInitialized = false;
+    std::string pathInfo, pickInfo;
+    bool pickStartNext = true;
     std::unique_ptr<ecm::MapCache> ecmCache;
     ecm::MapCache::Future pendingEcm;
     std::vector<double> areaWeights;
@@ -434,6 +440,7 @@ int run(const Options &options)
             {
                 // The map itself is radius independent; only the display of narrow parts changes.
                 ecmMap->settings.actorRadius = ecmSettings.actorRadius;
+                computePath = true;
                 updateOverlay = true;
             }
             if (ImGui::IsItemHovered())
@@ -470,11 +477,15 @@ int run(const Options &options)
                 {
                     pendingEcm = ecmCache->request(areaWeights);
                     ecmMap.reset();
+                    ecmPath.reset();
                     updateOverlay = true;
                 }
                 if (pendingEcm.valid())
                     ImGui::TextWrapped("Building area ECM in background...");
                 ImGui::Text("ECM variants: %zu", ecmCache->size());
+                ImGui::TextWrapped("Shift + left click terrain: set %s", pickStartNext ? "start" : "goal");
+                if (!pickInfo.empty())
+                    ImGui::TextWrapped("%s", pickInfo.c_str());
                 if (!numbers.empty())
                     updateAreaMarkers |= ImGui::Checkbox("Show area meshes", &showAreaMeshes);
                 if (!ecmMap && viewer::imgui_widgets::button_full_width("Clear ECM"))
@@ -500,6 +511,24 @@ int run(const Options &options)
                     ImGui::TextDisabled("Clearance: red < radius, yellow > green > cyan > blue (8x radius)");
                 if (ecmDisplay.spokes)
                     ImGui::TextDisabled("Spokes: orange left, purple right");
+                if (ImGui::CollapsingHeader("Path A to B"))
+                {
+                    const auto location = [](const char *label, ecm::Vec3 &point) {
+                        float xyz[] = {float(point.x), float(point.y), float(point.z)};
+                        if (!ImGui::InputFloat3(label, xyz, 3))
+                            return false;
+                        point = {xyz[0], xyz[1], xyz[2]};
+                        return true;
+                    };
+                    computePath |= location("Start (world)", pathStart);
+                    computePath |= location("Goal (world)", pathGoal);
+                    computePath |= parameter("Path spacing (m)", pathSpacing, 0.05f, 3);
+                    if (viewer::imgui_widgets::button_full_width("Find path"))
+                        computePath = true;
+                    updateOverlay |= ImGui::Checkbox("Show path", &showPath);
+                    ImGui::TextWrapped("%s", pathInfo.c_str());
+                    ImGui::TextWrapped("Green: A to A'. Yellow: medial axis. Red: B' to B.");
+                }
                 if (viewer::imgui_widgets::button_full_width("Clear ECM"))
                     clearEcm = true;
             }
@@ -519,7 +548,7 @@ int run(const Options &options)
         ImGui::Separator();
         viewer::imgui_widgets::section_heading("Navigation");
         ImGui::TextWrapped("Left drag: orbit\nRight drag: look\nMiddle drag: pan\nWheel: dolly / zoom\nW A S D: "
-                           "move\nQ / E: down / up\nShift: move faster\nHome: frame stage");
+                           "move\nQ / E: down / up\nShift: move faster\nShift + click: set path start / goal\nHome: frame stage");
         ImGui::End();
         if (actions.frame && rtx.loaded())
             frameStage();
@@ -527,7 +556,44 @@ int run(const Options &options)
 
         if (rtx.loaded())
         {
-            if (actions.dragButton < 0 && !io.WantCaptureMouse && io.MousePos.x >= panel)
+            // Mouse positions are window coordinates; the renderer uses framebuffer
+            // pixels and excludes the left panel. Match its aspect on high-DPI displays.
+            const double mouseX = io.MousePos.x * double(fw) / ww;
+            const double mouseY = io.MousePos.y * double(fh) / wh;
+            const bool inViewport = mouseX >= left && mouseX < fw && mouseY >= 0 && mouseY < fh;
+            const bool shiftPick = !io.WantCaptureMouse && inViewport && io.KeyShift && ImGui::IsMouseClicked(0);
+            if (shiftPick)
+            {
+                actions.dragButton = -1;
+                if (ecmCache)
+                {
+                    const auto ray = camera.ray(float(2 * (mouseX - left) / rw - 1),
+                                                float(1 - 2 * mouseY / rh), float(rw) / rh);
+                    ecm::Vec3 hit;
+                    const bool found = ecm::raycastFloor(ecmCache->scene(),
+                        {ray.origin.x, ray.origin.y, ray.origin.z},
+                        {ray.direction.x, ray.direction.y, ray.direction.z}, hit);
+                    const viewer::Vec3 delta{float(hit.x) - camera.pos.x, float(hit.y) - camera.pos.y,
+                                              float(hit.z) - camera.pos.z};
+                    const float depth = delta.dot(camera.forward);
+                    if (found && depth >= camera.nearClip && depth <= camera.farClip)
+                    {
+                        (pickStartNext ? pathStart : pathGoal) = hit;
+                        pickInfo = pickStartNext ? "Start picked" : "Goal picked";
+                        std::printf("%s: (%.6f, %.6f, %.6f)\n", pickInfo.c_str(), hit.x, hit.y, hit.z);
+                        pickStartNext = !pickStartNext;
+                        pathEndpointsInitialized = true;
+                        showPath = true;
+                        computePath = true;
+                        updateOverlay = true;
+                    }
+                    else
+                        pickInfo = "No terrain hit; next endpoint unchanged.";
+                }
+                else
+                    error = "Create the ECM first to pick path endpoints on its terrain.";
+            }
+            if (!shiftPick && actions.dragButton < 0 && !io.WantCaptureMouse && inViewport)
                 for (int button = 0; button < 3; ++button)
                     if (ImGui::IsMouseClicked(button))
                         actions.dragButton = button;
@@ -635,6 +701,7 @@ int run(const Options &options)
                 pendingEcm = {};
                 ecmCache = std::move(preparedCache);
                 ecmMap.reset();
+                ecmPath.reset();
                 pendingEcm = ecmCache->request(areaWeights);
                 rtx.setOverlay("");
                 rtx.setAreaMarkersVisible(showAreaMeshes);
@@ -654,6 +721,39 @@ int run(const Options &options)
             {
                 ecmMap = *pendingEcm.get(); // keep display changes separate from immutable cached maps
                 ecmMap->settings.actorRadius = ecmSettings.actorRadius;
+                if (!pathEndpointsInitialized && !ecmMap->empty())
+                {
+                    const ecm::Sample *first = nullptr, *last = nullptr;
+                    for (const auto &edge : ecmMap->edges)
+                        for (const auto &sample : edge.samples)
+                            if (!first || sample.clearance > first->clearance)
+                                first = &sample;
+                    double farthest = -1;
+                    for (const auto &edge : ecmMap->edges)
+                        for (const auto &sample : edge.samples)
+                        {
+                            const auto delta = ecm::Vec3{sample.position.x - first->position.x,
+                                sample.position.y - first->position.y, sample.position.z - first->position.z};
+                            const double distance = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+                            if (sample.clearance >= ecmSettings.actorRadius * 1.5 && distance > farthest)
+                            {
+                                last = &sample;
+                                farthest = distance;
+                            }
+                        }
+                    const auto offAxis = [](const ecm::Sample &sample) {
+                        return ecm::Vec3{sample.position.x + (sample.left.x - sample.position.x) * 0.2,
+                            sample.position.y + (sample.left.y - sample.position.y) * 0.2,
+                            sample.position.z + (sample.left.z - sample.position.z) * 0.2};
+                    };
+                    if (first)
+                    {
+                        pathStart = offAxis(*first);
+                        pathGoal = offAxis(last ? *last : *first);
+                        pathEndpointsInitialized = true;
+                    }
+                }
+                computePath = true;
                 const auto &s = ecmMap->stats;
                 const auto &prep = ecmCache->scene().stats();
                 char text[512];
@@ -676,19 +776,53 @@ int run(const Options &options)
             }
             pendingEcm = {};
         }
+        if (computePath && ecmMap && !clearEcm)
+        {
+            computePath = false;
+            ecmPath.reset();
+            try
+            {
+                ecm::Path path;
+                ecm::PathSettings settings;
+                settings.sampleSpacing = pathSpacing;
+                settings.actorRadius = ecmSettings.actorRadius;
+                if (ecm::findPath(*ecmMap, pathStart, pathGoal, path, settings))
+                {
+                    char info[128];
+                    std::snprintf(info, sizeof(info), "%.2f m, %zu samples", path.length, path.points.size());
+                    pathInfo = info;
+                    ecmPath = std::move(path);
+                    std::printf("Path: %s\n", pathInfo.c_str());
+                }
+                else
+                    pathInfo = "No route: endpoints must be in reachable free space with actor clearance.";
+            }
+            catch (const std::exception &e)
+            {
+                pathInfo = e.what();
+            }
+            updateOverlay = true;
+        }
         if ((clearEcm || updateOverlay) && rtx.loaded())
         {
             if (clearEcm)
             {
                 pendingEcm = {};
                 ecmMap.reset();
+                ecmPath.reset();
+                pathEndpointsInitialized = false;
+                pickStartNext = true;
+                pickInfo.clear();
                 ecmCache.reset();
                 areaWeights.clear();
             }
             clearEcm = updateOverlay = false;
             try
             {
-                rtx.setOverlay(ecmMap ? ecm_ovstage::ecmOverlayLayer(*ecmMap, ecmDisplay, rtx.overlayRoot()) : "");
+                const ecm_ovstage::PathEndpoints endpoints{pathStart, pathGoal};
+                rtx.setOverlay(ecmMap ? ecm_ovstage::ecmOverlayLayer(*ecmMap, ecmDisplay, rtx.overlayRoot(),
+                    showPath && ecmPath ? &*ecmPath : nullptr,
+                    showPath && pathEndpointsInitialized ? &endpoints : nullptr) : "");
                 rtx.setAreaMarkersVisible(showAreaMeshes || !ecmCache);
             }
             catch (const std::exception &e)
@@ -733,6 +867,11 @@ int run(const Options &options)
                 ecmCache.reset();
                 areaWeights.clear();
                 ecmMap.reset();
+                ecmPath.reset();
+                pathEndpointsInitialized = false;
+                pickStartNext = true;
+                pickInfo.clear();
+                computePath = false;
                 showAreaMeshes = false;
                 updateAreaMarkers = false;
                 if (options.topView)

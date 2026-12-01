@@ -12,6 +12,12 @@
 
 namespace ecm
 {
+class PreparedScene;
+namespace detail
+{
+struct PreparedData;
+struct PathQuery;
+}
 struct Vec3
 {
     double x = 0, y = 0, z = 0;
@@ -108,12 +114,51 @@ struct Map
     {
         return edges.empty();
     }
+
+  private:
+    std::shared_ptr<const detail::PreparedData> prepared_;
+    friend Map build(const PreparedScene &, const std::vector<double> &);
+    friend struct detail::PathQuery;
 };
 
-namespace detail
+struct Retraction
 {
-struct PreparedData;
-}
+    Vec3 position; // A' on the sampled medial axis, in world/stage units
+    Vec3 nearestObstacle; // nearest boundary point to the input A
+    uint32_t edge = uint32_t(-1);
+    std::size_t segment = 0; // samples[segment] -> samples[segment + 1]
+    double parameter = 0; // interpolation parameter on that segment
+};
+
+struct PathSettings
+{
+    double sampleSpacing = 0.1; // maximum distance between returned points, in meters
+    double actorRadius = 0; // horizontal clearance in meters; zero plans for a point
+    std::size_t maxPoints = 1000000; // sampling budget; throws std::length_error if exceeded
+};
+
+struct Path
+{
+    std::vector<Vec3> points; // A -> A' -> medial axis -> B' -> B, world/stage units
+    Retraction startRetraction, goalRetraction;
+    std::size_t startOnAxisIndex = 0, goalOnAxisIndex = 0;
+    double length = 0; // length of the returned 3D polyline, in meters
+};
+
+// ECM.pdf section 3: extend the ray nearestObstacle -> point to its first axis hit.
+// Uses the stored sampled curves, not a nearest-axis-point snap. Returns false for
+// points outside free space, insufficient clearance, or no valid connector.
+bool retractPoint(const Map &map, const Vec3 &point, Retraction &result, double actorRadius = 0);
+
+// Controller-independent, unweighted shortest route on the sampled medial axis between
+// retractions. No triangle traversal, path straightening, moving obstacles, or other actors.
+// Endpoints are vertically projected onto this map's prepared floor. Outside/blocked
+// endpoints and disconnected routes return false and clear result. Bad settings throw.
+// Preserves axis bends and A'/B' when sampling, so adjacent output points do not shortcut
+// a bend. actorRadius is checked on entire segments, including endpoint connections.
+// Coincident projected endpoints return one point without a retraction (edge == -1).
+bool findPath(const Map &map, const Vec3 &start, const Vec3 &goal, Path &result,
+              const PathSettings &settings = {});
 
 // Immutable, shareable floor heights/walkability and sparse area-cell membership.
 // Recreate when geometry, areas, height, slope, step, units, or grid settings change.
@@ -130,9 +175,15 @@ class PreparedScene
     std::shared_ptr<const detail::PreparedData> data_;
     friend PreparedScene prepare(const TriangleMesh &, const BuildSettings &, const std::vector<Area> &);
     friend Map build(const PreparedScene &, const std::vector<double> &);
+    friend bool raycastFloor(const PreparedScene &, const Vec3 &, const Vec3 &, Vec3 &);
 };
 
 PreparedScene prepare(const TriangleMesh &mesh, const BuildSettings &settings, const std::vector<Area> &areas = {});
+// Closest nonnegative ray hit on the physical prepared floor's horizontal cell surfaces.
+// Direction need not be normalized. Walls, markers, overlays and area permissions are
+// excluded. A hit in a forbidden area is valid for picking but cannot start a path there.
+// Returns false for an unprepared scene, nonfinite/zero ray, parallel ray, or a miss.
+bool raycastFloor(const PreparedScene &scene, const Vec3 &origin, const Vec3 &direction, Vec3 &hit);
 // Exactly one finite weight per areaNumbers(): -1 (forbidden) or >= 1 (allowed).
 // Positive costs do not change geometry; the caller retains them for future path searches.
 // Keeps all remaining connected components. A completely blocked floor returns an empty Map.

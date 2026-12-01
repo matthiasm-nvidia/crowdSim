@@ -77,6 +77,13 @@ target_compile_definitions(viewer_core PRIVATE
     CROWDSIM_OVSTAGE_BIN="${PROJECT_SOURCE_DIR}/deps/ovstage/bin"
     CROWDSIM_OVRTX_BIN="${PROJECT_SOURCE_DIR}/deps/ovrtx/bin")
 
+if(BUILD_TESTING)
+    add_executable(viewer_picking_tests src/viewer/tests/picking_tests.cpp src/viewer/Camera.cpp)
+    target_include_directories(viewer_picking_tests PRIVATE src/viewer)
+    target_link_libraries(viewer_picking_tests PRIVATE ecm::ecm)
+    add_test(NAME viewer_picking COMMAND viewer_picking_tests)
+endif()
+
 add_executable(crowdSim_viewer src/viewer/main.cpp src/viewer/FileDialog.cpp)
 target_link_libraries(crowdSim_viewer PRIVATE viewer_core viewer_ui)
 target_compile_options(crowdSim_viewer PRIVATE /W4 /utf-8)

@@ -14,6 +14,7 @@ option(ECM_BUILD_TESTS "Build the ECM unit tests" ${ECM_TOP_LEVEL})
 add_library(ecm STATIC
     src/Ecm.cpp
     src/MapCache.cpp
+    src/Path.cpp
     src/Heightfield.cpp
     src/Contours.cpp
     src/MedialAxis.cpp)
@@ -37,4 +38,7 @@ if(ECM_BUILD_TESTS)
     add_executable(area_ecm_tests tests/area_ecm_tests.cpp)
     target_link_libraries(area_ecm_tests PRIVATE ecm::ecm)
     add_test(NAME area_ecm COMMAND area_ecm_tests)
+    add_executable(path_tests tests/path_tests.cpp)
+    target_link_libraries(path_tests PRIVATE ecm::ecm)
+    add_test(NAME ecm_path COMMAND path_tests)
 endif()

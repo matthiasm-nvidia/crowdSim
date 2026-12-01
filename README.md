@@ -126,8 +126,8 @@ preprocesses and constructs an all-allowed map. Maps retain the source markers i
 `Map::areas` and the selected forbidden IDs in `Map::forbiddenAreas`.
 
 Positive weights are validated but do not affect ECM construction. The caller
-keeps the complete actor weight vector for a future A* traversal-cost calculation;
-path search and weighted path costs are not implemented yet.
+keeps the complete actor weight vector for a future weighted A* traversal-cost
+calculation. The initial path query below searches by geometric length only.
 
 Recreate the preparation and its cache when physical geometry, area markers,
 actor height, slope, step, cell size/budget, up axis or scene units change. Actors
@@ -147,6 +147,71 @@ separates preprocessing costs from variant costs.
 **Show area meshes** restores marker geometry for inspection. Changing floor-analysis
 settings rebuilds the preparation and cache; radius changes update only the display.
 **Create ECM** explicitly rebuilds the preparation, and **Clear ECM** releases it.
+
+### Initial medial-axis paths
+
+`ecm::findPath(map, A, B, path, settings)` is controller independent and follows
+sections 3-4 of `references/ECM.pdf`. It finds A's nearest boundary point, extends
+the ray from that boundary point through A to its first medial-axis intersection
+A', and does the same for B to obtain B'. It then uses A* to find the shortest
+sampled-axis route between A' and B'. The result is A -> A' -> medial axis -> B' -> B.
+This retraction is different from snapping to the nearest point on the axis.
+There is no triangle traversal or corridor-straightening stage.
+
+```cpp
+ecm::Path path;
+ecm::PathSettings query;
+query.sampleSpacing = 0.1; // maximum output segment length in meters
+query.actorRadius = 0.3;   // horizontal clearance in meters; default zero plans for a point
+if (ecm::findPath(map, start, goal, path, query))
+{
+    // path.points are world-space positions in stage units; path.length is in meters.
+    // These indices preserve A' and B' in the sampled output.
+    auto APrime = path.points[path.startOnAxisIndex];
+    auto BPrime = path.points[path.goalOnAxisIndex];
+}
+```
+
+Endpoints must be inside the selected map's free space and satisfy the requested
+radius. They are vertically projected onto its prepared floor. Outside/forbidden
+endpoints, insufficient clearance, and disconnected components return `false` and
+clear the output. Attachments can lie inside an edge or at a graph junction; queries
+on the same edge use its usable interval instead of requiring its wall endpoint
+to have clearance. All complete route segments and endpoint connections are checked
+against boundary segments, independently of the requested output spacing.
+
+Sampling preserves axis bends and both attachment points, so samples do not skip
+across corners. Connectors follow the retained floor heights. The graph itself is
+the builder's existing sampled approximation: smaller output spacing densifies it
+without changing the underlying curve approximation. `PathSettings::maxPoints`
+defaults to one million and raises `std::length_error` if sampling exceeds that
+budget; invalid settings raise `std::invalid_argument`. Coincident projected
+endpoints return one point and zero length without computing retractions.
+
+`ecm::retractPoint` exposes endpoint retraction separately. The initial implementation
+scans the boundary and sampled axis for retraction; it does not yet implement the
+paper's logarithmic ECM-cell point-location structure. Paths follow geometric
+length, with no positive area-cost weighting, moving obstacles, other actors,
+previous-path hints, or additional per-query height profiles. Forbidden areas are
+already represented by the selected map. This is a medial-axis route rather than
+a globally shortest or smoothed free-space path.
+
+In the viewer, expand **Path A to B** after creating the ECM. Enter start and goal
+coordinates in world/stage units and set **Path spacing (m)**. **Find path** updates
+the route, and **Show path** controls its overlay: green for A -> A', yellow along
+the medial axis, and red for B' -> B. A first pair of endpoints is initialized
+automatically; changing permissions or radius recomputes the query on the current
+map. No valid route is drawn while the requested ECM is pending.
+
+For debugging, **Shift + left click** in the terrain viewport alternates between
+setting the start and goal (start, goal, start, ...). Each terrain hit updates a
+green start or red goal marker and recomputes the path automatically. The panel
+shows which endpoint the next click will set. Misses and clicks on the UI do not
+advance the sequence; clearing the ECM or loading a scene resets it to start.
+Picking uses the prepared physical floor's cell heights, including slopes and
+holes, rather than a flat plane. It ignores area-marker meshes and debug overlays;
+a forbidden location can still be marked, in which case the path query reports
+no route. Create the ECM first to prepare the terrain for picking.
 
 ### Profiling
 

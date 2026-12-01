@@ -83,7 +83,8 @@ class Curves
 };
 } // namespace
 
-std::string ecmOverlayLayer(const ecm::Map &map, const EcmDisplay &display, const std::string &root)
+std::string ecmOverlayLayer(const ecm::Map &map, const EcmDisplay &display, const std::string &root,
+                            const ecm::Path *path, const PathEndpoints *endpoints)
 {
     const auto &settings = map.settings;
     const double units = 1 / settings.metersPerUnit;
@@ -100,7 +101,7 @@ std::string ecmOverlayLayer(const ecm::Map &map, const EcmDisplay &display, cons
         return display.clearanceColors ? clearanceColor(clearance, radius) : Color{0.1f, 0.9f, 1.0f};
     };
 
-    Curves axis, spokesLeft, spokesRight, boundary;
+    Curves axis, spokesLeft, spokesRight, boundary, route, markers;
     if (display.medialAxis)
         for (const auto &edge : map.edges)
         {
@@ -158,6 +159,46 @@ std::string ecmOverlayLayer(const ecm::Map &map, const EcmDisplay &display, cons
             boundary.add(points, std::vector<Color>(points.size(), Color{0.85f, 0.85f, 0.85f}));
         }
 
+    if (path && !path->points.empty())
+    {
+        std::vector<ecm::Vec3> points;
+        std::vector<Color> colors;
+        for (std::size_t i = 0; i < path->points.size(); ++i)
+        {
+            auto p = lifted(path->points[i]);
+            (settings.up == ecm::UpAxis::Z ? p.z : p.y) += lift;
+            points.push_back(p);
+            colors.push_back(i <= path->startOnAxisIndex ? Color{0.1f, 1.0f, 0.25f}
+                             : i >= path->goalOnAxisIndex ? Color{1.0f, 0.3f, 0.15f}
+                                                         : Color{1.0f, 0.9f, 0.05f});
+        }
+        route.add(points, colors);
+    }
+
+    if (endpoints)
+    {
+        const auto marker = [&](ecm::Vec3 point, Color color) {
+            point = lifted(point);
+            (settings.up == ecm::UpAxis::Z ? point.z : point.y) += lift;
+            const double radius = std::max(0.12, double(display.lineWidth) * 1.5) * units;
+            const auto offset = [&](double x, double y) {
+                return settings.up == ecm::UpAxis::Z ? ecm::Vec3{point.x + x, point.y + y, point.z}
+                                                    : ecm::Vec3{point.x + x, point.y, point.z + y};
+            };
+            std::vector<ecm::Vec3> circle;
+            for (int i = 0; i <= 24; ++i)
+            {
+                const double angle = i * 2 * 3.14159265358979323846 / 24;
+                circle.push_back(offset(radius * std::cos(angle), radius * std::sin(angle)));
+            }
+            markers.add(circle, std::vector<Color>(circle.size(), color));
+            markers.add({offset(-radius, 0), offset(radius, 0)}, {color, color});
+            markers.add({offset(0, -radius), offset(0, radius)}, {color, color});
+        };
+        marker(path && !path->points.empty() ? path->points.front() : endpoints->start, {0.1f, 1.0f, 0.25f});
+        marker(path && !path->points.empty() ? path->points.back() : endpoints->goal, {1.0f, 0.3f, 0.15f});
+    }
+
     std::ostringstream os;
     os.precision(9);
     os << "#usda 1.0\n";
@@ -177,6 +218,8 @@ std::string ecmOverlayLayer(const ecm::Map &map, const EcmDisplay &display, cons
     spokesLeft.write(os, "LeftSpokes", width * 0.5);
     spokesRight.write(os, "RightSpokes", width * 0.5);
     boundary.write(os, "Boundary", width * 0.6);
+    route.write(os, "Path", width * 1.6);
+    markers.write(os, "PathEndpoints", width);
     os << "    }\n";
     for (std::size_t i = 0; i + 1 < parts.size(); ++i)
         os << "}\n";
