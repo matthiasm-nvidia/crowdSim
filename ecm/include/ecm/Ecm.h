@@ -130,17 +130,31 @@ struct Retraction
     double parameter = 0; // interpolation parameter on that segment
 };
 
+enum class SmoothingMethod
+{
+    Corridor,
+    NeighborAverage
+};
+
 struct PathSettings
 {
     double sampleSpacing = 0.1; // maximum distance between returned points, in meters
     double actorRadius = 0; // horizontal clearance in meters; zero plans for a point
     std::size_t maxPoints = 1000000; // sampling budget; throws std::length_error if exceeded
+    bool smooth = false; // enable the selected smoothing method; false preserves the axis route
+    double wallClearance = 0.3; // preferred extra clearance beyond actorRadius, in meters (smooth mode)
+    double turnRadius = 0.75; // maximum corner trim distance in meters; zero disables rounding
+    SmoothingMethod smoothingMethod = SmoothingMethod::Corridor; // used when smooth=true
+    double averagingSpacing = 0.25; // initial approximately uniform horizontal spacing, meters
+    std::size_t averagingIterations = 20; // sequential averaging sweeps, 0..10000
+    double averagingRelaxation = 1.8; // (0,2]; unsafe/non-shortening steps are reduced
 };
 
 struct Path
 {
-    std::vector<Vec3> points; // A -> A' -> medial axis -> B' -> B, world/stage units
+    std::vector<Vec3> points; // world/stage units; smoothed routes need not pass through A'/B'
     Retraction startRetraction, goalRetraction;
+    // Indices into points in axis mode only; both are size_t(-1) for a smoothed path.
     std::size_t startOnAxisIndex = 0, goalOnAxisIndex = 0;
     double length = 0; // length of the returned 3D polyline, in meters
 };
@@ -151,12 +165,18 @@ struct Path
 bool retractPoint(const Map &map, const Vec3 &point, Retraction &result, double actorRadius = 0);
 
 // Controller-independent, unweighted shortest route on the sampled medial axis between
-// retractions. No triangle traversal, path straightening, moving obstacles, or other actors.
+// retractions, optionally shortened and rounded inside a clearance corridor.
+// No terrain triangle traversal, moving obstacles, or other actors.
 // Endpoints are vertically projected onto this map's prepared floor. Outside/blocked
 // endpoints and disconnected routes return false and clear result. Bad settings throw.
-// Preserves axis bends and A'/B' when sampling, so adjacent output points do not shortcut
-// a bend. actorRadius is checked on entire segments, including endpoint connections.
+// Axis mode preserves bends and A'/B'. In both modes actorRadius is checked on
+// entire segments, including endpoint connections, independently of sample spacing.
 // Coincident projected endpoints return one point without a retraction (edge == -1).
+// With smooth=true, use shortcuts inside a conservative disk corridor and collision-checked
+// quadratic corner rounding. actorRadius is mandatory; wallClearance is a preference,
+// reduced near endpoints and bottlenecks. Retractions remain available as metadata.
+// NeighborAverage instead resamples and sequentially averages neighbors with fixed
+// endpoints, backtracking for clearance and length. turnRadius applies to Corridor only.
 bool findPath(const Map &map, const Vec3 &start, const Vec3 &goal, Path &result,
               const PathSettings &settings = {});
 

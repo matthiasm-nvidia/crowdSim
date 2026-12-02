@@ -168,7 +168,7 @@ std::string ecmOverlayLayer(const ecm::Map &map, const EcmDisplay &display, cons
             auto p = lifted(path->points[i]);
             (settings.up == ecm::UpAxis::Z ? p.z : p.y) += lift;
             points.push_back(p);
-            colors.push_back(i <= path->startOnAxisIndex ? Color{0.1f, 1.0f, 0.25f}
+            colors.push_back(path->startOnAxisIndex == std::size_t(-1) || i <= path->startOnAxisIndex ? Color{0.1f, 1.0f, 0.25f}
                              : i >= path->goalOnAxisIndex ? Color{1.0f, 0.3f, 0.15f}
                                                          : Color{1.0f, 0.9f, 0.05f});
         }

@@ -148,7 +148,7 @@ separates preprocessing costs from variant costs.
 settings rebuilds the preparation and cache; radius changes update only the display.
 **Create ECM** explicitly rebuilds the preparation, and **Clear ECM** releases it.
 
-### Initial medial-axis paths
+### Medial-axis and smooth corridor paths
 
 `ecm::findPath(map, A, B, path, settings)` is controller independent and follows
 sections 3-4 of `references/ECM.pdf`. It finds A's nearest boundary point, extends
@@ -156,19 +156,29 @@ the ray from that boundary point through A to its first medial-axis intersection
 A', and does the same for B to obtain B'. It then uses A* to find the shortest
 sampled-axis route between A' and B'. The result is A -> A' -> medial axis -> B' -> B.
 This retraction is different from snapping to the nearest point on the axis.
-There is no triangle traversal or corridor-straightening stage.
+This axis mode remains available for inspecting the underlying route. Smooth mode
+then shortens and rounds it inside a clearance corridor, independently of terrain
+triangles.
 
 ```cpp
 ecm::Path path;
 ecm::PathSettings query;
 query.sampleSpacing = 0.1; // maximum output segment length in meters
 query.actorRadius = 0.3;   // horizontal clearance in meters; default zero plans for a point
+query.smooth = true;       // false (API default) retains the medial-axis route
+query.wallClearance = 0.3; // preferred additional distance from walls, in meters
+query.turnRadius = 0.75;   // maximum corner trim distance, in meters; zero disables rounding
+// Alternative: apply neighbor averaging directly to the original axis route.
+// query.smoothingMethod = ecm::SmoothingMethod::NeighborAverage;
+// query.averagingSpacing = 0.25; // approximately uniform initial spacing, in meters
+// query.averagingIterations = 20;
+// query.averagingRelaxation = 1.8; // supports (0,2], including 2.0 with backtracking
 if (ecm::findPath(map, start, goal, path, query))
 {
     // path.points are world-space positions in stage units; path.length is in meters.
-    // These indices preserve A' and B' in the sampled output.
-    auto APrime = path.points[path.startOnAxisIndex];
-    auto BPrime = path.points[path.goalOnAxisIndex];
+    // Retractions remain available even when the smooth path bypasses them.
+    auto APrime = path.startRetraction.position;
+    auto BPrime = path.goalRetraction.position;
 }
 ```
 
@@ -180,26 +190,104 @@ on the same edge use its usable interval instead of requiring its wall endpoint
 to have clearance. All complete route segments and endpoint connections are checked
 against boundary segments, independently of the requested output spacing.
 
-Sampling preserves axis bends and both attachment points, so samples do not skip
+In axis mode, sampling preserves axis bends and both attachment points, so samples do not skip
 across corners. Connectors follow the retained floor heights. The graph itself is
 the builder's existing sampled approximation: smaller output spacing densifies it
 without changing the underlying curve approximation. `PathSettings::maxPoints`
 defaults to one million and raises `std::length_error` if sampling exceeds that
-budget; invalid settings raise `std::invalid_argument`. Coincident projected
+budget (including intermediate corridor/rounding samples); invalid settings raise `std::invalid_argument`. Coincident projected
 endpoints return one point and zero length without computing retractions.
+
+Smooth mode uses the empty-disk interpretation of ECM's nearest-obstacle spokes.
+Along the axis route and its endpoint connectors, the boundary index evaluates
+empty disks, whose radii are reduced by the actor radius and preferred wall margin.
+Shortcuts replace intervals of the original route only when their entire length
+is covered by that interval's disk union and passes boundary clearance checks.
+Coverage is checked analytically using segment/circle intersection intervals;
+overlapping disks are not treated as ordered funnel portals. Each shortcut
+removes length from the original route. The preferred margin is reduced near endpoints and tight
+passages to keep the disk chain connected, while the actor radius remains mandatory.
+If disks cannot overlap, the already checked original route bridges the gap.
+
+Quadratic corner arcs blend the resulting straight segments, with their trim
+distance reduced when a collision or disk-corridor coverage check fails. Every emitted segment respects
+the actor radius, even at coarse output spacing; difficult bends can remain sharp
+when there is no room to round them. The path follows the prepared floor heights.
+Smoothed paths need not visit A'/B': their retractions are metadata, and
+`startOnAxisIndex` / `goalOnAxisIndex` are both `std::size_t(-1)`.
+
+This is a conservative sampled approximation of the clearance-corridor approach
+in [Geraerts, *Planning Short Paths with Clearance using Explicit Corridors* (2010)](https://webspace.science.uu.nl/~gerae101/pdf/ecm.pdf),
+Sections III-V. It uses disk-union shortcuts and collision-checked geometric rounding,
+rather than the paper's exact circular-arc funnel and force-based Indicative Route
+Method. It requires neither a terrain triangulation nor a movement controller,
+and does not claim a globally shortest path or a particular turning radius.
+
+As an independent alternative, `SmoothingMethod::NeighborAverage` starts with
+the original axis route and resamples it at `averagingSpacing` (default 0.25 m).
+Original corner points are retained wherever uniform resampling would violate
+clearance. Each interior point then moves toward its neighbors' midpoint:
+`p += averagingRelaxation * ((previous + next) / 2 - p)`. Endpoints stay fixed.
+Updates are sequential, with sweep direction alternating each iteration.
+`averagingIterations` defaults to 20 (allowed range 0..10000), with relaxation 1.8; zero performs
+only the initial resampling. It can stop early when movements become negligible.
+
+Every move checks both complete adjacent segments and the moved point's travel
+against the map boundary. It preserves the desired wall margin wherever the
+existing local segments have it, and otherwise preserves their available clearance
+without reducing the actor radius. Failed steps are halved. Steps must also shorten
+the local polyline, so relaxation 2.0 is reduced when reflection would oscillate.
+This mode does not run corridor shortcuts or corner rounding; `turnRadius` applies
+only to the corridor method. Smaller averaging spacing generally needs more
+iterations to smooth the same bend. Output spacing and floor projection apply
+to both methods.
+
+#### Warehouse smoothing comparison (2026-12-02)
+
+Release CPU measurements on an Intel Core i7-13700KF, using
+`scenes/warehouseNoRoof.usd` with its ECM already built. A double sweep of the
+clearance-filtered graph selected a long route from
+`(2.407386077, -19.589458634, 0.000004590)` to
+`(-29.063715811, 35.444820589, -0.000001681)` in world/stage units.
+Both methods used actor radius 0.3 m, preferred extra clearance 0.3 m and output
+spacing 0.1 m. Corridor corner trim was 0.75 m; averaging used spacing 0.25 m,
+20 iterations and relaxation 1.8. Each method had two warmups followed by
+21 measured queries, with execution order rotated between repetitions.
+
+| Method | Path length | Median whole query | Median smoothing stage | 95th percentile query |
+| --- | ---: | ---: | ---: | ---: |
+| Original medial axis | 129.66 m | 3.79 ms | — | 4.38 ms |
+| Corridor shortcuts + rounding | 119.44 m | 7.87 ms | 4.20 ms | 8.44 ms |
+| Neighbor averaging | 117.96 m | 359.66 ms | 355.82 ms | 368.64 ms |
+
+Temporary timing instrumentation separated the common route construction from
+the smoothing stage; scene loading and ECM construction are excluded. Averaging
+was about 1.2% shorter but about 46 times slower for the complete query on this
+route. One measured averaging query used 529 control points and spent 33 ms in
+initial resampling and 323 ms in the constrained iterations. The largest angle
+between adjacent returned horizontal segments was 2.28 degrees for corridor
+rounding versus 22.12 degrees for averaging: after 20 passes, averaging can still
+retain kinks where moves are constrained. This is one route on one machine,
+not a general performance bound; repeated clearance queries dominate the
+current averaging implementation rather than the midpoint arithmetic.
 
 `ecm::retractPoint` exposes endpoint retraction separately. The initial implementation
 scans the boundary and sampled axis for retraction; it does not yet implement the
 paper's logarithmic ECM-cell point-location structure. Paths follow geometric
 length, with no positive area-cost weighting, moving obstacles, other actors,
 previous-path hints, or additional per-query height profiles. Forbidden areas are
-already represented by the selected map. This is a medial-axis route rather than
-a globally shortest or smoothed free-space path.
+already represented by the selected map.
 
 In the viewer, expand **Path A to B** after creating the ECM. Enter start and goal
 coordinates in world/stage units and set **Path spacing (m)**. **Find path** updates
-the route, and **Show path** controls its overlay: green for A -> A', yellow along
-the medial axis, and red for B' -> B. A first pair of endpoints is initialized
+the route, and **Show path** controls its overlay. **Smooth path** is
+enabled by default and draws the entire path green. **Smoothing method** selects
+**Corridor shortcuts** (the default) or **Neighbor averaging**. The latter exposes
+**Averaging spacing (m)**, **Relaxation**, and **Averaging iterations** for comparison.
+**Extra wall clearance (m)**
+sets the preferred margin beyond the actor radius; **Corner trim (m)** controls
+rounding. Disable smoothing to compare with the original route: green for A -> A',
+yellow along the medial axis, and red for B' -> B. A first pair of endpoints is initialized
 automatically; changing permissions or radius recomputes the query on the current
 map. No valid route is drawn while the requested ECM is pending.
 

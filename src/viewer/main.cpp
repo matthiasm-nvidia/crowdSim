@@ -359,6 +359,10 @@ int run(const Options &options)
     std::optional<ecm::Path> ecmPath;
     ecm::Vec3 pathStart{}, pathGoal{};
     double pathSpacing = 0.1;
+    bool smoothPath = true;
+    int pathSmoothingMethod = 0, pathAveragingIterations = 20;
+    double pathAveragingSpacing = 0.25, pathAveragingRelaxation = 1.8;
+    double pathWallClearance = 0.3, pathTurnRadius = 0.75;
     bool computePath = false, showPath = true, pathEndpointsInitialized = false;
     std::string pathInfo, pickInfo;
     bool pickStartNext = true;
@@ -523,11 +527,31 @@ int run(const Options &options)
                     computePath |= location("Start (world)", pathStart);
                     computePath |= location("Goal (world)", pathGoal);
                     computePath |= parameter("Path spacing (m)", pathSpacing, 0.05f, 3);
+                    computePath |= ImGui::Checkbox("Smooth path", &smoothPath);
+                    if (smoothPath)
+                    {
+                        computePath |= parameter("Extra wall clearance (m)", pathWallClearance, 0.05f, 3);
+                        computePath |= ImGui::Combo("Smoothing method", &pathSmoothingMethod,
+                            "Corridor shortcuts\0Neighbor averaging\0");
+                        if (pathSmoothingMethod == 0)
+                            computePath |= parameter("Corner trim (m)", pathTurnRadius, 0.05f, 3);
+                        else
+                        {
+                            computePath |= parameter("Averaging spacing (m)", pathAveragingSpacing, 0.05f, 3);
+                            computePath |= parameter("Relaxation", pathAveragingRelaxation, 0.1f, 2);
+                            if (ImGui::InputInt("Averaging iterations", &pathAveragingIterations))
+                            {
+                                pathAveragingIterations = std::clamp(pathAveragingIterations, 0, 10000);
+                                computePath = true;
+                            }
+                        }
+                    }
                     if (viewer::imgui_widgets::button_full_width("Find path"))
                         computePath = true;
                     updateOverlay |= ImGui::Checkbox("Show path", &showPath);
                     ImGui::TextWrapped("%s", pathInfo.c_str());
-                    ImGui::TextWrapped("Green: A to A'. Yellow: medial axis. Red: B' to B.");
+                    ImGui::TextWrapped(smoothPath ? "Green: smoothed path."
+                        : "Green: A to A'. Yellow: medial axis. Red: B' to B.");
                 }
                 if (viewer::imgui_widgets::button_full_width("Clear ECM"))
                     clearEcm = true;
@@ -786,6 +810,14 @@ int run(const Options &options)
                 ecm::PathSettings settings;
                 settings.sampleSpacing = pathSpacing;
                 settings.actorRadius = ecmSettings.actorRadius;
+                settings.smooth = smoothPath;
+                settings.wallClearance = pathWallClearance;
+                settings.turnRadius = pathTurnRadius;
+                settings.smoothingMethod = pathSmoothingMethod == 0 ? ecm::SmoothingMethod::Corridor
+                    : ecm::SmoothingMethod::NeighborAverage;
+                settings.averagingSpacing = pathAveragingSpacing;
+                settings.averagingRelaxation = pathAveragingRelaxation;
+                settings.averagingIterations = std::size_t(pathAveragingIterations);
                 if (ecm::findPath(*ecmMap, pathStart, pathGoal, path, settings))
                 {
                     char info[128];
