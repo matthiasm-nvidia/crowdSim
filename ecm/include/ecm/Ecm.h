@@ -1,7 +1,7 @@
 #pragma once
-// Explicit Corridor Map (Geraerts 2010) for one walkable floor of an arbitrary triangle soup.
+// Explicit Corridor Maps (Geraerts 2010) for walkable surfaces of an arbitrary triangle soup.
 //
-// Pipeline: triangles -> voxel heightfield -> largest connected walkable floor -> free-space
+// Pipeline: triangles -> voxel heightfield -> connected surfaces and planar layers -> free-space
 // boundary polygons -> segment Voronoi diagram -> medial axis annotated with clearance and the
 // closest obstacle points on either side. Nothing here depends on USD or the viewer.
 #include <cstdint>
@@ -17,6 +17,8 @@ namespace detail
 {
 struct PreparedData;
 struct PathQuery;
+struct MultiLayerQuery;
+struct LayerNavigation;
 }
 struct Vec3
 {
@@ -53,6 +55,14 @@ struct BuildSettings
     // Horizontal voxel size in meters. Grows automatically when the grid would exceed maxCells.
     double cellSize = 0.05;
     std::size_t maxCells = std::size_t(4096) * 4096;
+    // Walkable components not connected to anything else are kept only if their area reaches this,
+    // in square meters (the largest component is always kept). Filters table tops, pillar caps and
+    // the inside of small closed shells while retaining e.g. elevator-only floors.
+    double minIslandArea = 10;
+    // Each navigation layer's chart extends this far (meters) across its seams onto physically
+    // connected surfaces of other layers. Routes switch layers inside these overlaps, so it must
+    // exceed about twice the largest actor radius that should pass between layers.
+    double layerOverlap = 3;
     // Scene description.
     UpAxis up = UpAxis::Y;
     double metersPerUnit = 1;
@@ -90,9 +100,11 @@ struct BuildStats
     int gridWidth = 0, gridHeight = 0;
     double cellSize = 0; // meters, after automatic growth
     std::size_t walkableCells = 0;
+    std::size_t layerCount = 0; // planar navigation charts; may contain disconnected components
+    std::size_t portalCount = 0; // traversable cell-neighbor links crossing chart boundaries
     std::size_t boundaryLoops = 0, boundarySegments = 0;
     std::size_t voronoiEdges = 0;
-    double floorHeight = 0; // stage units, median of the selected floor
+    double floorHeight = 0; // stage units, median of the retained physical surfaces
     double rasterizeMs = 0, floorMs = 0, contourMs = 0, voronoiMs = 0, graphMs = 0;
     // Subtimings of voronoiMs: site setup/diagram construction, then medial-axis extraction/sampling.
     double voronoiDiagramMs = 0, medialAxisMs = 0;
@@ -101,6 +113,11 @@ struct BuildStats
 
 struct Map
 {
+    // Multi-layer maps retain each chart's ECM. A chart is one planar layer plus an overlap band
+    // (BuildSettings::layerOverlap) across its seams, so neighboring charts' graphs duplicate the
+    // overlap. The vectors below concatenate the chart graphs for rendering.
+    // Empty for a single-layer map. Layer indices are stable across permission variants.
+    std::vector<Map> layers;
     std::vector<Vertex> vertices;
     std::vector<Edge> edges;
     // Free-space boundary (obstacle outlines) at floor height, closed loops without a repeated end point.
@@ -117,8 +134,11 @@ struct Map
 
   private:
     std::shared_ptr<const detail::PreparedData> prepared_;
+    std::shared_ptr<const detail::LayerNavigation> navigation_;
     friend Map build(const PreparedScene &, const std::vector<double> &);
     friend struct detail::PathQuery;
+    friend struct detail::MultiLayerQuery;
+    friend void preparePathQueries(const Map &, double);
 };
 
 struct Retraction
@@ -154,7 +174,8 @@ struct Path
 {
     std::vector<Vec3> points; // world/stage units; smoothed routes need not pass through A'/B'
     Retraction startRetraction, goalRetraction;
-    // Indices into points in axis mode only; both are size_t(-1) for a smoothed path.
+    // Indices into points in axis mode only; both are size_t(-1) for a smoothed path
+    // or a route that changes layers.
     std::size_t startOnAxisIndex = 0, goalOnAxisIndex = 0;
     double length = 0; // length of the returned 3D polyline, in meters
 };
@@ -167,7 +188,7 @@ bool retractPoint(const Map &map, const Vec3 &point, Retraction &result, double 
 // Controller-independent, unweighted shortest route on the sampled medial axis between
 // retractions, optionally shortened and rounded inside a clearance corridor.
 // No terrain triangle traversal, moving obstacles, or other actors.
-// Endpoints are vertically projected onto this map's prepared floor. Outside/blocked
+// Endpoints are vertically projected onto the closest prepared surface by height. Outside/blocked
 // endpoints and disconnected routes return false and clear result. Bad settings throw.
 // Axis mode preserves bends and A'/B'. In both modes actorRadius is checked on
 // entire segments, including endpoint connections, independently of sample spacing.
@@ -177,8 +198,20 @@ bool retractPoint(const Map &map, const Vec3 &point, Retraction &result, double 
 // reduced near endpoints and bottlenecks. Retractions remain available as metadata.
 // NeighborAverage instead resamples and sequentially averages neighbors with fixed
 // endpoints, backtracking for clearance and length. turnRadius applies to Corridor only.
+// Multi-layer queries search the charts' medial axes together with transfer points: positions
+// in chart overlaps that keep the most clearance in both charts. Each leg of the route is an
+// ordinary single-chart ECM path (axis or smoothed) and legs join at transfer points.
+// Retractions refer to the first and last leg, offset into the aggregate edge list.
 bool findPath(const Map &map, const Vec3 &start, const Vec3 &goal, Path &result,
               const PathSettings &settings = {});
+
+// Prepare the shared multi-layer transfer graph (leg costs between transfer points) for an
+// actor radius, in meters.
+// Call during actor setup (or on a loading worker) for each distinct radius in use.
+// Map construction prepares BuildSettings::actorRadius. An unprepared radius is
+// prepared synchronously by its first query; subsequent queries share that graph.
+// Safe to call concurrently. Single-layer maps need no additional preparation.
+void preparePathQueries(const Map &map, double actorRadius);
 
 // Immutable, shareable floor heights/walkability and sparse area-cell membership.
 // Recreate when geometry, areas, height, slope, step, units, or grid settings change.

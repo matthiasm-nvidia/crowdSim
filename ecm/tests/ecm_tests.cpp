@@ -98,8 +98,12 @@ void checkInvariants(const ecm::Map &map, double metersPerUnit)
             ++bad;
         for (const auto &s : e.samples)
         {
-            const double left = distance(s.position, s.left) * metersPerUnit;
-            const double right = distance(s.position, s.right) * metersPerUnit;
+            const auto horizontalDistance = [&](const ecm::Vec3 &a, const ecm::Vec3 &b) {
+                return std::hypot(a.x - b.x, map.settings.up == ecm::UpAxis::Z ? a.y - b.y : a.z - b.z) *
+                       metersPerUnit;
+            };
+            const double left = horizontalDistance(s.position, s.left);
+            const double right = horizontalDistance(s.position, s.right);
             if (s.clearance < 0 || std::abs(left - s.clearance) > tolerance || std::abs(right - s.clearance) > tolerance)
                 ++bad;
         }
@@ -144,7 +148,12 @@ void pillar()
     settings.up = ecm::UpAxis::Z;
     const auto map = run("pillar", scene, settings);
     expect(cycles(map) == 1, "one cycle around the pillar");
+    // The pillar's top and the enclosed bottom of its hollow shell are small unconnected islands.
     expect(map.boundary.size() == 2, "outer boundary and pillar hole");
+    auto keepIslands = settings;
+    keepIslands.minIslandArea = 0;
+    expect(ecm::build(scene.mesh, keepIslands).boundary.size() == 4,
+           "minIslandArea = 0 also keeps the pillar top and the shell's enclosed bottom");
 }
 
 void table(double actorHeight, std::size_t expectedCycles)
@@ -179,7 +188,8 @@ void mezzanine()
     ecm::BuildSettings settings;
     settings.up = ecm::UpAxis::Z;
     const auto map = run("mezzanine", scene, settings);
-    expect(std::abs(map.stats.floorHeight) < 1e-6, "ground floor selected");
+    expect(std::abs(map.stats.floorHeight) < 1e-6, "ground floor remains the median elevation");
+    expect(map.stats.layerCount >= 2, "both ground and mezzanine are retained");
     expect(cycles(map) == 1, "only the column is an obstacle below the mezzanine");
 }
 
@@ -194,7 +204,13 @@ void ramp(double maxSlope, bool connected)
     settings.maxSlopeDegrees = maxSlope;
     const auto map = run(("ramp, max slope " + std::to_string(maxSlope)).c_str(), scene, settings);
     const double area = double(map.stats.walkableCells) * map.stats.cellSize * map.stats.cellSize;
-    expect(connected ? area > 190 : std::abs(area - 100) < 3, "ramp joins the platform only when walkable");
+    // The platform is a hollow triangle shell. Its top and its inaccessible bottom (60 m^2 each)
+    // exceed minIslandArea, so both are retained alongside the ground in disconnected mode.
+    expect(connected ? area > 190 : std::abs(area - 220) < 3,
+           "all ground and shell surfaces are retained; only a walkable ramp joins the platform top");
+    ecm::Path path;
+    expect(ecm::findPath(map, {5, 5, 0}, {17, 5, 2}, path) == connected,
+           "an excessive ramp slope prevents travel between retained floors");
 }
 
 void yUpCentimeters()

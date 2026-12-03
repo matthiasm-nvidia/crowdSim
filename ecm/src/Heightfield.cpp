@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <queue>
 #include <stdexcept>
 
 namespace ecm::detail
@@ -199,8 +200,8 @@ double FloorGrid::heightAt(double x, double y) const
     return best;
 }
 
-FloorGrid buildFloor(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices,
-                     const FloorSettings &settings, BuildStats &stats)
+FloorLayers buildFloors(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices,
+                       const FloorSettings &settings, BuildStats &stats)
 {
     auto start = Clock::now();
     double minU = std::numeric_limits<double>::max(), minV = minU;
@@ -256,69 +257,276 @@ FloorGrid buildFloor(const std::vector<Vec3> &vertices, const std::vector<uint32
     const auto standable = [&](int32_t s) {
         return field.spans[s].walkable && ceiling(s) - field.spans[s].hi >= settings.actorHeight;
     };
-    // Flood fill 4-connected surfaces whose heights differ by at most a step and whose shared
-    // opening fits the actor. The largest region is the floor.
-    std::vector<int32_t> region(field.spans.size(), -1);
-    std::vector<std::size_t> regionSize;
-    std::vector<std::pair<int32_t, int32_t>> queue; // (column, span)
-    const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
-    for (int32_t column = 0; column < int32_t(field.heads.size()); ++column)
+    // Preserve each usable top surface, even when several occupy the same column. Neighbor
+    // links encode physical connectivity before the surfaces are partitioned into 2D layers.
+    FloorLayers result;
+    result.columns.resize(field.heads.size());
+    std::vector<float> ceilings;
+    for (uint32_t column = 0; column < uint32_t(field.heads.size()); ++column)
         for (int32_t s = field.heads[column]; s != -1; s = field.spans[s].next)
-        {
-            if (region[s] != -1 || !standable(s))
-                continue;
-            const int32_t id = int32_t(regionSize.size());
-            regionSize.push_back(0);
-            region[s] = id;
-            queue.assign(1, {column, s});
-            while (!queue.empty())
+            if (standable(s))
             {
-                const auto [c, a] = queue.back();
-                queue.pop_back();
-                ++regionSize[id];
-                const int cx = c % grid.width, cy = c / grid.width;
-                const float floorA = field.spans[a].hi, ceilA = ceiling(a);
-                for (int k = 0; k < 4; ++k)
-                {
-                    const int nx = cx + dx[k], ny = cy + dy[k];
-                    if (nx < 0 || ny < 0 || nx >= grid.width || ny >= grid.height)
-                        continue;
-                    const int32_t nc = ny * grid.width + nx;
-                    for (int32_t b = field.heads[nc]; b != -1; b = field.spans[b].next)
-                    {
-                        if (region[b] != -1 || !standable(b))
-                            continue;
-                        const float floorB = field.spans[b].hi;
-                        if (std::abs(floorB - floorA) > settings.maxStep ||
-                            std::min(ceilA, ceiling(b)) - std::max(floorA, floorB) < settings.actorHeight)
-                            continue;
-                        region[b] = id;
-                        queue.push_back({nc, b});
-                    }
-                }
+                if (result.surfaces.size() >= std::size_t(UINT32_MAX))
+                    throw std::runtime_error("Too many walkable surfaces; increase the cell size.");
+                const uint32_t id = uint32_t(result.surfaces.size());
+                result.columns[column].push_back(id);
+                result.surfaces.push_back({column, UINT32_MAX, field.spans[s].hi, {}});
+                ceilings.push_back(ceiling(s));
+            }
+    if (result.surfaces.empty())
+        throw std::runtime_error("No walkable floor found. Check the slope, step and height settings.");
+
+    const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+    for (uint32_t id = 0; id < uint32_t(result.surfaces.size()); ++id)
+    {
+        auto &surface = result.surfaces[id];
+        surface.neighbors.reserve(4);
+        const int cx = int(surface.column) % grid.width, cy = int(surface.column) / grid.width;
+        for (int k = 0; k < 4; ++k)
+        {
+            const int nx = cx + dx[k], ny = cy + dy[k];
+            if (nx < 0 || ny < 0 || nx >= grid.width || ny >= grid.height)
+                continue;
+            for (const auto neighbor : result.columns[std::size_t(ny) * grid.width + nx])
+            {
+                const auto &other = result.surfaces[neighbor];
+                if (std::abs(other.height - surface.height) <= settings.maxStep &&
+                    std::min(ceilings[id], ceilings[neighbor]) - std::max(surface.height, other.height) >=
+                        settings.actorHeight)
+                    surface.neighbors.push_back(neighbor);
             }
         }
-    if (regionSize.empty())
-        throw std::runtime_error("No walkable floor found. Check the slope, step and height settings.");
-    const int32_t floorRegion =
-        int32_t(std::max_element(regionSize.begin(), regionSize.end()) - regionSize.begin());
+    }
 
-    grid.floor.assign(field.heads.size(), std::numeric_limits<float>::quiet_NaN());
-    std::vector<float> heights;
-    for (std::size_t column = 0; column < field.heads.size(); ++column)
-        for (int32_t s = field.heads[column]; s != -1; s = field.spans[s].next)
-            if (region[s] == floorRegion)
+    // Drop small unconnected components: table tops, pillar caps and the inside of small closed
+    // shells are walkable surfaces but not floors. The largest component is always kept.
+    {
+        std::vector<uint32_t> component(result.surfaces.size(), UINT32_MAX), stack;
+        std::vector<std::size_t> sizes;
+        for (uint32_t seed = 0; seed < uint32_t(result.surfaces.size()); ++seed)
+        {
+            if (component[seed] != UINT32_MAX)
+                continue;
+            const auto id = uint32_t(sizes.size());
+            sizes.push_back(0);
+            component[seed] = id;
+            stack.assign(1, seed);
+            while (!stack.empty())
             {
-                // A self-overlapping floor (e.g. a spiral ramp) keeps its lowest surface per column.
-                grid.floor[column] = field.spans[s].hi;
-                heights.push_back(field.spans[s].hi);
+                const auto s = stack.back();
+                stack.pop_back();
+                ++sizes[id];
+                for (const auto n : result.surfaces[s].neighbors)
+                    if (component[n] == UINT32_MAX)
+                    {
+                        component[n] = id;
+                        stack.push_back(n);
+                    }
+            }
+        }
+        const auto largest = std::size_t(std::max_element(sizes.begin(), sizes.end()) - sizes.begin());
+        const double minCells = settings.minIslandArea / (cell * cell);
+        std::vector<uint8_t> keep(sizes.size());
+        bool dropped = false;
+        for (std::size_t c = 0; c < sizes.size(); ++c)
+        {
+            keep[c] = c == largest || double(sizes[c]) >= minCells;
+            dropped = dropped || !keep[c];
+        }
+        if (dropped)
+        {
+            std::vector<uint32_t> remap(result.surfaces.size(), UINT32_MAX);
+            std::vector<FloorSurface> kept;
+            for (uint32_t s = 0; s < uint32_t(result.surfaces.size()); ++s)
+                if (keep[component[s]])
+                {
+                    remap[s] = uint32_t(kept.size());
+                    kept.push_back(std::move(result.surfaces[s]));
+                }
+            for (auto &surface : kept)
+                for (auto &n : surface.neighbors)
+                    n = remap[n]; // components are closed under neighbor links
+            for (auto &column : result.columns)
+                column.clear();
+            for (uint32_t s = 0; s < uint32_t(kept.size()); ++s)
+                result.columns[kept[s].column].push_back(s);
+            result.surfaces = std::move(kept);
+        }
+    }
+    std::vector<float> heights;
+    heights.reserve(result.surfaces.size());
+    for (const auto &surface : result.surfaces)
+        heights.push_back(surface.height);
+
+    // Assign layers in height order so stairs cannot claim strips of an upper floor before
+    // the ground below is filled. Keep physically connected neighbors in the same layer if possible.
+    // The extra adjacent-cell test preserves cliffs and walls when projecting the layer:
+    // any adjacent cells in one layer must be joined by a physical neighbor link.
+    std::vector<uint32_t> seeds(result.surfaces.size());
+    for (uint32_t id = 0; id < uint32_t(seeds.size()); ++id)
+        seeds[id] = id;
+    std::sort(seeds.begin(), seeds.end(), [&](uint32_t a, uint32_t b) {
+        const float ha = result.surfaces[a].height, hb = result.surfaces[b].height;
+        return ha != hb ? ha < hb : a < b;
+    });
+    const auto fits = [&](uint32_t id, uint32_t layer) {
+        const auto &surface = result.surfaces[id];
+        const auto &occupied = result.layers[layer].surfaceIds;
+        if (occupied[surface.column] != UINT32_MAX)
+            return false;
+        const int cx = int(surface.column) % grid.width, cy = int(surface.column) / grid.width;
+        for (int k = 0; k < 4; ++k)
+        {
+            const int nx = cx + dx[k], ny = cy + dy[k];
+            if (nx < 0 || ny < 0 || nx >= grid.width || ny >= grid.height)
+                continue;
+            const auto other = occupied[std::size_t(ny) * grid.width + nx];
+            if (other != UINT32_MAX &&
+                std::find(surface.neighbors.begin(), surface.neighbors.end(), other) == surface.neighbors.end())
+                return false;
+        }
+        return true;
+    };
+    for (const auto id : seeds)
+    {
+        auto &surface = result.surfaces[id];
+        uint32_t layer = UINT32_MAX;
+        for (const auto neighbor : surface.neighbors)
+        {
+            const auto candidate = result.surfaces[neighbor].layer;
+            if (candidate != UINT32_MAX && fits(id, candidate))
+            {
+                layer = candidate;
                 break;
             }
+        }
+        if (layer == UINT32_MAX)
+            for (uint32_t candidate = 0; candidate < uint32_t(result.layers.size()); ++candidate)
+                if (fits(id, candidate))
+                {
+                    layer = candidate;
+                    break;
+                }
+        if (layer == UINT32_MAX)
+        {
+            // Bound the aggregate dense layer storage as well as the horizontal raster.
+            // Reject an impractical input explicitly rather than dropping upper surfaces.
+            constexpr std::size_t maxLayerBytes = std::size_t(1024) * 1024 * 1024;
+            const std::size_t cells = field.heads.size();
+            if (cells > maxLayerBytes / (sizeof(float) + sizeof(uint32_t)) /
+                            (result.layers.size() + 1))
+                throw std::runtime_error("Navigation layers exceed the memory budget; increase the cell size.");
+            layer = uint32_t(result.layers.size());
+            auto &created = result.layers.emplace_back(grid);
+            created.floor.assign(cells, std::numeric_limits<float>::quiet_NaN());
+            created.surfaceIds.assign(cells, UINT32_MAX);
+        }
+        surface.layer = layer;
+        result.layers[layer].floor[surface.column] = surface.height;
+        result.layers[layer].surfaceIds[surface.column] = id;
+    }
+
+    // Extend every chart across its seams onto the connected surfaces of other layers, in order
+    // of planar distance from the seam. A seam is then interior to the overlap of two charts, and
+    // each chart's ECM sees real walls (not the seam) within the band. Columns already used by a
+    // chart, and cells that would join physically disconnected neighbors, stay excluded.
+    const double reach = settings.overlap / cell;
+    if (result.layers.size() > 1 && reach >= 1)
+    {
+        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> seams(result.layers.size()); // (core, other)
+        for (uint32_t s = 0; s < uint32_t(result.surfaces.size()); ++s)
+            for (const auto n : result.surfaces[s].neighbors)
+                if (result.surfaces[n].layer != result.surfaces[s].layer)
+                    seams[result.surfaces[s].layer].push_back({s, n});
+        struct Item
+        {
+            double distance;
+            uint32_t surface, seed; // seed: the chart's own surface where the band started
+            bool operator<(const Item &other) const
+            {
+                return distance != other.distance ? distance > other.distance : surface > other.surface;
+            }
+        };
+        const auto planar = [&](uint32_t a, uint32_t b) {
+            const int ax = int(result.surfaces[a].column % grid.width), ay = int(result.surfaces[a].column / grid.width);
+            const int bx = int(result.surfaces[b].column % grid.width), by = int(result.surfaces[b].column / grid.width);
+            return std::hypot(double(ax - bx), double(ay - by));
+        };
+        for (uint32_t layer = 0; layer < uint32_t(result.layers.size()); ++layer)
+        {
+            auto &chart = result.layers[layer];
+            std::priority_queue<Item> band;
+            for (const auto [core, other] : seams[layer])
+                band.push({planar(core, other), other, core});
+            while (!band.empty())
+            {
+                const auto item = band.top();
+                band.pop();
+                const auto &surface = result.surfaces[item.surface];
+                if (!fits(item.surface, layer))
+                    continue;
+                chart.floor[surface.column] = surface.height;
+                chart.surfaceIds[surface.column] = item.surface;
+                for (const auto n : surface.neighbors)
+                    if (chart.surfaceIds[result.surfaces[n].column] == UINT32_MAX)
+                    {
+                        const double d = planar(item.seed, n);
+                        if (d <= reach)
+                            band.push({d, n, item.seed});
+                    }
+            }
+        }
+    }
     std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
     stats.floorHeight = heights[heights.size() / 2];
     stats.gridWidth = grid.width;
     stats.gridHeight = grid.height;
     stats.floorMs = msSince(start);
+    return result;
+}
+
+FloorGrid buildFloor(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices,
+                     const FloorSettings &settings, BuildStats &stats)
+{
+    auto floors = buildFloors(vertices, indices, settings, stats);
+    // Keep the old diagnostic API's largest-component selection and lowest surface per column.
+    std::vector<uint8_t> visited(floors.surfaces.size());
+    std::vector<uint32_t> largest, queue;
+    for (uint32_t seed = 0; seed < uint32_t(floors.surfaces.size()); ++seed)
+    {
+        if (visited[seed])
+            continue;
+        queue.assign(1, seed);
+        visited[seed] = 1;
+        for (std::size_t q = 0; q < queue.size(); ++q)
+            for (const auto neighbor : floors.surfaces[queue[q]].neighbors)
+                if (!visited[neighbor])
+                {
+                    visited[neighbor] = 1;
+                    queue.push_back(neighbor);
+                }
+        if (queue.size() > largest.size())
+            largest = queue;
+    }
+    auto grid = std::move(floors.layers.front());
+    std::fill(grid.floor.begin(), grid.floor.end(), std::numeric_limits<float>::quiet_NaN());
+    std::fill(grid.surfaceIds.begin(), grid.surfaceIds.end(), UINT32_MAX);
+    for (const auto id : largest)
+    {
+        const auto &surface = floors.surfaces[id];
+        auto &height = grid.floor[surface.column];
+        if (std::isnan(height) || surface.height < height)
+        {
+            height = surface.height;
+            grid.surfaceIds[surface.column] = id;
+        }
+    }
+    std::vector<float> heights;
+    for (const auto height : grid.floor)
+        if (!std::isnan(height))
+            heights.push_back(height);
+    std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
+    stats.floorHeight = heights[heights.size() / 2];
     return grid;
 }
 } // namespace ecm::detail

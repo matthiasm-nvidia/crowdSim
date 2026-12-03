@@ -3,6 +3,7 @@
 #include "Heightfield.h"
 #include "MedialAxis.h"
 #include "PreparedData.h"
+#include "LayerNavigation.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -39,11 +40,14 @@ void validate(const BuildSettings &s)
         throw std::invalid_argument("Maximum slope must be between 0 and 90 degrees.");
     if (s.maxCells < 16)
         throw std::invalid_argument("The cell budget is too small.");
+    if (!std::isfinite(s.minIslandArea) || s.minIslandArea < 0 || !std::isfinite(s.layerOverlap) || s.layerOverlap < 0)
+        throw std::invalid_argument("Minimum island area and layer overlap must be finite and nonnegative.");
 }
 
-// Conservative triangle/square intersection. A marker is projected onto the selected
-// floor; touching cells count, including footprints thinner than one grid cell.
-void markArea(std::vector<uint8_t> &mask, const Area &area, const detail::FloorGrid &grid, UpAxis up)
+// Conservative triangle/square intersection. Markers attach to the nearest surface
+// in height, so a platform marker does not also forbid the floor beneath it.
+void markArea(std::vector<uint8_t> &mask, const Area &area, const detail::FloorGrid &grid, UpAxis up,
+              const detail::FloorLayers &floors)
 {
     const auto &mesh = area.mesh;
     if (mesh.indices.size() % 3)
@@ -60,7 +64,7 @@ void markArea(std::vector<uint8_t> &mask, const Area &area, const detail::FloorG
             if (mesh.indices[i + k] >= mesh.vertices.size())
                 throw std::invalid_argument("Area marker index out of range.");
             const auto v = toPlane(mesh.vertices[mesh.indices[i + k]], up);
-            p[k] = {(v.x - grid.originU) / grid.cellSize, (v.y - grid.originV) / grid.cellSize, 0};
+            p[k] = {(v.x - grid.originU) / grid.cellSize, (v.y - grid.originV) / grid.cellSize, v.z};
             if (!std::isfinite(p[k].x) || !std::isfinite(p[k].y))
                 throw std::invalid_argument("Area marker coordinates exceed the grid range.");
             loX = std::min(loX, p[k].x);
@@ -101,7 +105,47 @@ void markArea(std::vector<uint8_t> &mask, const Area &area, const detail::FloorG
                     hit = hi >= centre - extent - epsilon && lo <= centre + extent + epsilon;
                 }
                 if (hit)
-                    mask[index] = 1;
+                {
+                    const double determinant = (p[1].x - p[0].x) * (p[2].y - p[0].y) -
+                                               (p[2].x - p[0].x) * (p[1].y - p[0].y);
+                    const double u = ((x + 0.5 - p[0].x) * (p[2].y - p[0].y) -
+                                      (y + 0.5 - p[0].y) * (p[2].x - p[0].x)) / determinant;
+                    const double v = ((p[1].x - p[0].x) * (y + 0.5 - p[0].y) -
+                                      (p[1].y - p[0].y) * (x + 0.5 - p[0].x)) / determinant;
+                    double height = p[0].z + u * (p[1].z - p[0].z) + v * (p[2].z - p[0].z);
+                    if (u < 0 || v < 0 || u + v > 1)
+                    {
+                        // A subcell marker may touch only the cell's corner. Use its closest
+                        // triangle point instead of extrapolating a sloped plane to the centre.
+                        double nearest2 = INFINITY;
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            const auto &a = p[k], &b = p[(k + 1) % 3];
+                            const double dx = b.x - a.x, dy = b.y - a.y;
+                            const double t = std::clamp(((x + 0.5 - a.x) * dx + (y + 0.5 - a.y) * dy) /
+                                                        (dx * dx + dy * dy), 0.0, 1.0);
+                            const double qx = a.x + t * dx - x - 0.5, qy = a.y + t * dy - y - 0.5;
+                            if (qx * qx + qy * qy < nearest2)
+                            {
+                                nearest2 = qx * qx + qy * qy;
+                                height = a.z + t * (b.z - a.z);
+                            }
+                        }
+                    }
+                    uint32_t nearest = uint32_t(-1);
+                    double distance = INFINITY;
+                    for (const auto id : floors.columns[index])
+                    {
+                        const double d = std::abs(floors.surfaces[id].height - height);
+                        if (d < distance)
+                        {
+                            distance = d;
+                            nearest = id;
+                        }
+                    }
+                    if (nearest == grid.surfaceIds[index])
+                        mask[index] = 1;
+                }
             }
     }
 }
@@ -173,30 +217,77 @@ PreparedScene prepare(const TriangleMesh &mesh, const BuildSettings &settings, c
     floorSettings.maxStep = settings.maxStepHeight * units;
     floorSettings.cosMaxSlope = std::cos(settings.maxSlopeDegrees * 3.14159265358979323846 / 180);
     floorSettings.maxCells = settings.maxCells;
-    data->grid = detail::buildFloor(plane, mesh.indices, floorSettings, stats);
-    const auto &grid = data->grid;
-    stats.cellSize = grid.cellSize * settings.metersPerUnit;
-
-    data->mask.resize(grid.floor.size());
-    for (std::size_t i = 0; i < data->mask.size(); ++i)
-        data->mask[i] = !std::isnan(grid.floor[i]);
+    floorSettings.minIslandArea = settings.minIslandArea * units * units;
+    floorSettings.overlap = settings.layerOverlap * units;
+    data->floors = detail::buildFloors(plane, mesh.indices, floorSettings, stats);
+    stats.layerCount = data->floors.layers.size();
+    stats.cellSize = data->floors.layers.front().cellSize * settings.metersPerUnit;
+    for (uint32_t id = 0; id < data->floors.surfaces.size(); ++id)
+        for (const auto neighbor : data->floors.surfaces[id].neighbors)
+            if (neighbor > id && data->floors.surfaces[id].layer != data->floors.surfaces[neighbor].layer)
+                ++stats.portalCount;
     auto start = Clock::now();
     for (const auto &area : areas)
         data->areaNumbers.push_back(area.number);
     std::sort(data->areaNumbers.begin(), data->areaNumbers.end());
     data->areaNumbers.erase(std::unique(data->areaNumbers.begin(), data->areaNumbers.end()), data->areaNumbers.end());
-    for (const auto number : data->areaNumbers)
+    for (auto &grid : data->floors.layers)
     {
-        std::vector<uint8_t> membership(grid.floor.size());
-        for (const auto &area : areas)
-            if (area.number == number)
-                markArea(membership, area, grid, settings.up);
-        auto &cells = data->areaCells.emplace_back();
-        for (std::size_t i = 0; i < membership.size(); ++i)
-            if (membership[i])
-                cells.push_back(uint32_t(i));
+        auto child = std::make_shared<detail::PreparedData>();
+        child->settings = settings;
+        child->stats = stats;
+        child->stats.layerCount = 1;
+        child->stats.portalCount = 0;
+        child->areas = areas;
+        child->areaNumbers = data->areaNumbers;
+        child->mask.resize(grid.floor.size());
+        for (std::size_t i = 0; i < child->mask.size(); ++i)
+            child->mask[i] = !std::isnan(grid.floor[i]);
+        for (const auto number : data->areaNumbers)
+        {
+            std::vector<uint8_t> membership(grid.floor.size());
+            for (const auto &area : areas)
+                if (area.number == number)
+                    markArea(membership, area, grid, settings.up, data->floors);
+            auto &cells = child->areaCells.emplace_back();
+            for (std::size_t i = 0; i < membership.size(); ++i)
+                if (membership[i])
+                    cells.push_back(uint32_t(i));
+        }
+        child->grid = std::move(grid);
+        data->layers.push_back(std::move(child));
     }
-    stats.areaRasterizeMs = msSince(start);
+    if (data->layers.size() == 1)
+    {
+        auto child = std::const_pointer_cast<detail::PreparedData>(data->layers.front());
+        child->floors = std::move(data->floors);
+        data = std::move(child);
+    }
+    else
+    {
+        // Root grid stores only common coordinates; the children own dense chart arrays.
+        // (The grids in data->floors.layers were moved into the children.)
+        const auto &first = data->layers.front()->grid;
+        data->grid.width = first.width;
+        data->grid.height = first.height;
+        data->grid.originU = first.originU;
+        data->grid.originV = first.originV;
+        data->grid.cellSize = first.cellSize;
+        data->floors.layers.clear();
+        data->mask.assign(data->floors.surfaces.size(), 1);
+        data->areaCells.resize(data->areaNumbers.size());
+        // Root area membership is per surface; overlapping charts mark shared surfaces twice.
+        for (const auto &child : data->layers)
+            for (std::size_t a = 0; a < child->areaCells.size(); ++a)
+                for (const auto column : child->areaCells[a])
+                    data->areaCells[a].push_back(child->grid.surfaceIds[column]);
+        for (auto &cells : data->areaCells)
+        {
+            std::sort(cells.begin(), cells.end());
+            cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+        }
+    }
+    data->stats.areaRasterizeMs = msSince(start);
     PreparedScene scene;
     scene.data_ = std::move(data);
     return scene;
@@ -248,15 +339,27 @@ bool raycastFloor(const PreparedScene &scene, const Vec3 &origin, const Vec3 &di
     while (x >= 0 && y >= 0 && x < grid.width && y < grid.height && current <= leave)
     {
         const double end = std::min({nextX, nextY, leave});
-        if (grid.walkable(x, y))
-        {
-            const double height = grid.floor[std::size_t(y) * grid.width + x];
-            const double t = (height - o.z) / d.z;
-            if (std::isfinite(t) && t >= 0 && t >= current - 1e-9 && t <= end + 1e-9)
+        const auto column = std::size_t(y) * grid.width + x;
+        double first = INFINITY, height = 0;
+        const auto consider = [&](double h) {
+            const double t = (h - o.z) / d.z;
+            if (std::isfinite(t) && t >= 0 && t >= current - 1e-9 && t <= end + 1e-9 && t < first)
             {
-                hit = fromPlane(o.x + t * d.x, o.y + t * d.y, height, data.settings.up);
-                return true;
+                first = t;
+                height = h;
             }
+        };
+        if (!data.floors.columns.empty())
+        {
+            for (const auto id : data.floors.columns[column])
+                consider(data.floors.surfaces[id].height);
+        }
+        else if (grid.walkable(x, y))
+            consider(grid.floor[column]);
+        if (std::isfinite(first))
+        {
+            hit = fromPlane(o.x + first * d.x, o.y + first * d.y, height, data.settings.up);
+            return true;
         }
         if (!std::isfinite(end) || end >= leave)
             break;
@@ -273,6 +376,61 @@ Map build(const PreparedScene &scene, const std::vector<double> &areaWeights)
     const auto key = detail::permissionKey(scene, areaWeights);
     const auto &data = *scene.data_;
     const auto &settings = data.settings;
+    if (data.layers.size() > 1)
+    {
+        Map map;
+        map.prepared_ = scene.data_;
+        map.settings = settings;
+        map.areas = data.areas;
+        map.stats = data.stats;
+        map.stats.rasterizeMs = map.stats.floorMs = map.stats.areaRasterizeMs = 0;
+        for (std::size_t a = 0; a < key.size(); ++a)
+            if (key[a])
+                map.forbiddenAreas.push_back(data.areaNumbers[a]);
+        for (const auto &layer : data.layers)
+        {
+            PreparedScene child;
+            child.data_ = layer;
+            auto built = build(child, areaWeights);
+            const auto vertexOffset = uint32_t(map.vertices.size()), edgeOffset = uint32_t(map.edges.size());
+            for (auto vertex : built.vertices)
+            {
+                for (auto &edge : vertex.edges)
+                    edge += edgeOffset;
+                map.vertices.push_back(std::move(vertex));
+            }
+            for (auto edge : built.edges)
+            {
+                edge.from += vertexOffset;
+                edge.to += vertexOffset;
+                map.edges.push_back(std::move(edge));
+            }
+            map.boundary.insert(map.boundary.end(), built.boundary.begin(), built.boundary.end());
+            auto &stats = map.stats;
+            const auto &s = built.stats;
+            stats.boundaryLoops += s.boundaryLoops;
+            stats.boundarySegments += s.boundarySegments;
+            stats.voronoiEdges += s.voronoiEdges;
+            stats.maskMs += s.maskMs;
+            stats.contourMs += s.contourMs;
+            stats.voronoiMs += s.voronoiMs;
+            stats.voronoiDiagramMs += s.voronoiDiagramMs;
+            stats.medialAxisMs += s.medialAxisMs;
+            stats.graphMs += s.graphMs;
+            map.layers.push_back(std::move(built));
+        }
+        // Count physical surfaces once, although chart overlaps share them.
+        std::vector<uint8_t> blocked(data.floors.surfaces.size());
+        for (std::size_t a = 0; a < key.size(); ++a)
+            if (key[a])
+                for (const auto s : data.areaCells[a])
+                    blocked[s] = 1;
+        map.stats.walkableCells = std::size_t(std::count(blocked.begin(), blocked.end(), uint8_t(0)));
+        const auto navigationStart = Clock::now();
+        map.navigation_ = detail::buildLayerNavigation(map);
+        map.stats.graphMs += msSince(navigationStart);
+        return map;
+    }
     const auto &grid = data.grid;
     Map map;
     map.prepared_ = scene.data_;
@@ -304,7 +462,7 @@ Map build(const PreparedScene &scene, const std::vector<double> &areaWeights)
     // rasterization. Allow that envelope for areas so outward simplification can remove
     // the staircase; ordinary physical ECMs retain their original one-cell tolerance.
     const double boundaryTolerance = restricted ? std::sqrt(2.0) : 1.0;
-    const auto boundary = detail::extractBoundary(mask, grid.width, grid.height, boundaryTolerance, !restricted,
+    const auto boundary = detail::extractBoundary(mask, grid.width, grid.height, boundaryTolerance, false,
                                                   restricted ? &simplificationMask : nullptr);
     stats.walkableCells = boundary.freeCells;
     stats.boundaryLoops = boundary.loops.size();

@@ -1,11 +1,20 @@
 #include "PreparedData.h"
+#include "LayerNavigation.h"
 #include "ecm/Ecm.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <functional>
+#include <future>
 #include <limits>
 #include <numeric>
+#include <map>
+#include <mutex>
 #include <queue>
 #include <stdexcept>
+#include <set>
+#include <tuple>
+#include <unordered_map>
 
 namespace ecm
 {
@@ -94,7 +103,9 @@ void validate(const Map &map, double radius)
 
 namespace detail
 {
-struct PathQuery
+// Boundary segments of one map in planar meters with a bounding-volume hierarchy. Immutable and
+// shareable between queries (and between copies of the same map).
+struct PathIndex
 {
     struct Boundary
     {
@@ -107,20 +118,19 @@ struct PathQuery
         std::size_t begin = 0, end = 0;
         int left = -1, right = -1;
     };
-    const Map &map;
-    double units;
     std::vector<Boundary> boundary;
     std::vector<std::vector<Point>> loops;
     std::vector<std::size_t> order;
     std::vector<Node> nodes;
 
-    explicit PathQuery(const Map &source) : map(source), units(map.settings.metersPerUnit)
+    explicit PathIndex(const Map &map)
     {
+        const double units = map.settings.metersPerUnit;
         for (const auto &loop : map.boundary)
         {
             auto &points = loops.emplace_back();
             for (const auto p : loop)
-                points.push_back(plane(p));
+                points.push_back({p.x * units, (map.settings.up == UpAxis::Z ? p.y : p.z) * units});
             for (std::size_t i = 0; i < points.size(); ++i)
             {
                 Boundary segment{points[i], points[(i + 1) % points.size()], {}};
@@ -132,7 +142,54 @@ struct PathQuery
         order.resize(boundary.size());
         std::iota(order.begin(), order.end(), std::size_t(0));
         if (!order.empty())
-            buildIndex(0, order.size());
+            build(0, order.size());
+    }
+    int build(std::size_t begin, std::size_t end)
+    {
+        const auto id = int(nodes.size());
+        nodes.push_back({{}, begin, end, -1, -1});
+        for (auto i = begin; i < end; ++i)
+        {
+            nodes[id].box.include(boundary[order[i]].box.lo);
+            nodes[id].box.include(boundary[order[i]].box.hi);
+        }
+        if (end - begin > 8)
+        {
+            const auto &box = nodes[id].box;
+            const bool x = box.hi.x - box.lo.x >= box.hi.y - box.lo.y;
+            const auto middle = begin + (end - begin) / 2;
+            std::nth_element(
+                order.begin() + begin, order.begin() + middle, order.begin() + end, [&](std::size_t a, std::size_t b) {
+                    const auto &aa = boundary[a].box, &bb = boundary[b].box;
+                    return x ? aa.lo.x + aa.hi.x < bb.lo.x + bb.hi.x : aa.lo.y + aa.hi.y < bb.lo.y + bb.hi.y;
+                });
+            const int left = build(begin, middle), right = build(middle, end);
+            nodes[id].left = left;
+            nodes[id].right = right;
+        }
+        return id;
+    }
+};
+
+struct PathQuery
+{
+    using Boundary = PathIndex::Boundary;
+    using Node = PathIndex::Node;
+    const Map &map;
+    double units;
+    std::shared_ptr<const PathIndex> index;
+    const std::vector<Boundary> &boundary;
+    const std::vector<std::vector<Point>> &loops;
+    const std::vector<std::size_t> &order;
+    const std::vector<Node> &nodes;
+
+    explicit PathQuery(const Map &source) : PathQuery(source, std::make_shared<const PathIndex>(source))
+    {
+    }
+    PathQuery(const Map &source, std::shared_ptr<const PathIndex> shared)
+        : map(source), units(map.settings.metersPerUnit), index(std::move(shared)), boundary(index->boundary),
+          loops(index->loops), order(index->order), nodes(index->nodes)
+    {
     }
     Point plane(Vec3 p) const
     {
@@ -154,31 +211,6 @@ struct PathQuery
                 h = sampled;
         }
         return map.settings.up == UpAxis::Z ? Vec3{p.x / units, p.y / units, h} : Vec3{p.x / units, h, p.y / units};
-    }
-    int buildIndex(std::size_t begin, std::size_t end)
-    {
-        const auto id = int(nodes.size());
-        nodes.push_back({{}, begin, end, -1, -1});
-        for (auto i = begin; i < end; ++i)
-        {
-            nodes[id].box.include(boundary[order[i]].box.lo);
-            nodes[id].box.include(boundary[order[i]].box.hi);
-        }
-        if (end - begin > 8)
-        {
-            const auto &box = nodes[id].box;
-            const bool x = box.hi.x - box.lo.x >= box.hi.y - box.lo.y;
-            const auto middle = begin + (end - begin) / 2;
-            std::nth_element(
-                order.begin() + begin, order.begin() + middle, order.begin() + end, [&](std::size_t a, std::size_t b) {
-                    const auto &aa = boundary[a].box, &bb = boundary[b].box;
-                    return x ? aa.lo.x + aa.hi.x < bb.lo.x + bb.hi.x : aa.lo.y + aa.hi.y < bb.lo.y + bb.hi.y;
-                });
-            const int left = buildIndex(begin, middle), right = buildIndex(middle, end);
-            nodes[id].left = left;
-            nodes[id].right = right;
-        }
-        return id;
     }
     bool inside(Point p) const
     {
@@ -247,6 +279,34 @@ struct PathQuery
                 const auto &s = boundary[order[i]];
                 best = std::min(best, distance2(p, closest(p, s.a, s.b)));
             }
+    }
+    // Closest boundary point via the hierarchy. (Shared segment corners give the same point; distinct
+    // equidistant points may resolve differently than a linear scan would.)
+    void nearestNode(int id, Point p, double &best, Point &point) const
+    {
+        if (nodes.empty())
+            return;
+        const auto &node = nodes[id];
+        const Point clamped{std::clamp(p.x, node.box.lo.x, node.box.hi.x), std::clamp(p.y, node.box.lo.y, node.box.hi.y)};
+        if (distance2(p, clamped) > best)
+            return;
+        if (node.left >= 0)
+        {
+            nearestNode(node.left, p, best, point);
+            nearestNode(node.right, p, best, point);
+            return;
+        }
+        for (auto i = node.begin; i < node.end; ++i)
+        {
+            const auto &s = boundary[order[i]];
+            const auto n = closest(p, s.a, s.b);
+            const double d2 = distance2(p, n);
+            if (d2 < best)
+            {
+                best = d2;
+                point = n;
+            }
+        }
     }
     double clearance(Point p) const
     {
@@ -575,16 +635,7 @@ struct PathQuery
             return false;
         Point nearest{};
         double nearest2 = INFINITY;
-        for (const auto &segment : boundary)
-        {
-            const auto n = closest(q, segment.a, segment.b);
-            const double d2 = distance2(q, n);
-            if (d2 < nearest2)
-            {
-                nearest2 = d2;
-                nearest = n;
-            }
-        }
+        nearestNode(0, q, nearest2, nearest);
         if (!std::isfinite(nearest2) || nearest2 <= epsilon * epsilon)
             return false;
         const auto direction = (q - nearest) * (1 / std::sqrt(nearest2));
@@ -635,12 +686,596 @@ struct PathQuery
         return true;
     }
 };
+std::vector<std::vector<double>> edgeLengths(const Map &map, const PathQuery &query);
+std::vector<uint8_t> openEdges(const Map &map, const PathQuery &query, const std::vector<std::vector<double>> &curves,
+                               double radius);
+// Single-chart findPath without argument validation. `open` optionally caches openEdges.
+bool routeChart(const Map &map, const PathQuery &query, const std::vector<uint8_t> *open,
+                const std::vector<std::vector<double>> *lengths, const Vec3 &start, const Vec3 &goal, Path &result,
+                const PathSettings &settings);
+
+// ---- Multi-layer routing -------------------------------------------------------------
+// Each layer chart has its own ECM. Charts overlap across their seams (see buildFloors), so a
+// seam is never a wall inside the overlap. Transfer points are positions in an overlap with the
+// most clearance in both charts; routes are single-chart ECM legs joined at transfer points.
+
+// Shortest-route costs on one chart's medial axis for one actor radius. Mirrors findPath's
+// graph (retraction connectors, edge splitting, edges skipped when too narrow) using the
+// sampled clearances; the final legs are recomputed by findPath itself.
+struct ChartSearch
+{
+    struct Anchor
+    {
+        Vec3 point; // lifted onto the chart's floor
+        Retraction retraction;
+        double progress = 0, clearance = 0; // along the retraction edge; axis clearance there
+        bool valid = false;
+    };
+    const Map &chart;
+    const PathQuery &query;
+    double radius;
+    const std::vector<uint8_t> &whole;              // openEdges for this radius
+    const std::vector<std::vector<double>> &curves; // edgeLengths: cumulative 3D length per sample, meters
+
+    ChartSearch(const Map &source, const PathQuery &index, double actorRadius, const std::vector<uint8_t> &open,
+                const std::vector<std::vector<double>> &lengths)
+        : chart(source), query(index), radius(actorRadius), whole(open), curves(lengths)
+    {
+    }
+    bool usable(uint32_t edge) const
+    {
+        const auto &d = curves[edge];
+        return d.size() >= 2 && d.back() > epsilon;
+    }
+    // Is the part of an edge between two progress values wide enough? lo/hi clearances are the
+    // interpolated axis clearances at the cut points.
+    bool open(uint32_t edge, double lo, double hi, double loClearance, double hiClearance) const
+    {
+        double narrowest = std::min(loClearance, hiClearance);
+        const auto &d = curves[edge];
+        const auto &samples = chart.edges[edge].samples;
+        for (std::size_t i = 0; i < samples.size(); ++i)
+            if (d[i] > lo && d[i] < hi)
+                narrowest = std::min(narrowest, samples[i].clearance);
+        return narrowest >= radius - 1e-9;
+    }
+    Anchor anchor(Vec3 p) const
+    {
+        Anchor a;
+        if (!query.validPoint(p, radius))
+            return a;
+        a.point = query.lift(query.plane(p), chart.stats.floorHeight);
+        if (!query.retract(a.point, a.retraction, radius) || !usable(a.retraction.edge))
+            return a;
+        const auto &r = a.retraction;
+        const auto &d = curves[r.edge];
+        const auto &samples = chart.edges[r.edge].samples;
+        a.progress = d[r.segment] + (d[r.segment + 1] - d[r.segment]) * r.parameter;
+        a.clearance = samples[r.segment].clearance +
+                      (samples[r.segment + 1].clearance - samples[r.segment].clearance) * r.parameter;
+        a.valid = true;
+        return a;
+    }
+    double connector(const Anchor &a) const
+    {
+        return query.distance(a.point, a.retraction.position);
+    }
+    // Route costs from an anchor to every axis vertex.
+    std::vector<double> search(const Anchor &source) const
+    {
+        std::vector<double> costs(chart.vertices.size(), INFINITY);
+        using Item = std::pair<double, uint32_t>;
+        std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
+        const auto relax = [&](uint32_t vertex, double cost) {
+            if (cost < costs[vertex])
+            {
+                costs[vertex] = cost;
+                queue.push({cost, vertex});
+            }
+        };
+        const auto edge = source.retraction.edge;
+        const auto &e = chart.edges[edge];
+        const double base = connector(source), length = curves[edge].back();
+        if (open(edge, 0, source.progress, e.samples.front().clearance, source.clearance))
+            relax(e.from, base + source.progress);
+        if (open(edge, source.progress, length, source.clearance, e.samples.back().clearance))
+            relax(e.to, base + length - source.progress);
+        while (!queue.empty())
+        {
+            const auto [cost, vertex] = queue.top();
+            queue.pop();
+            if (cost > costs[vertex])
+                continue;
+            for (const auto id : chart.vertices[vertex].edges)
+            {
+                const auto &next = chart.edges[id];
+                if (!whole[id])
+                    continue;
+                relax(next.from == vertex ? next.to : next.from, cost + curves[id].back());
+            }
+        }
+        return costs;
+    }
+    // Route cost from the anchor behind `costs` (see search) to another anchor.
+    double cost(const std::vector<double> &costs, const Anchor &source, const Anchor &target) const
+    {
+        if (query.distance(source.point, target.point) <= epsilon)
+            return 0;
+        const auto edge = target.retraction.edge;
+        const auto &e = chart.edges[edge];
+        const double length = curves[edge].back();
+        double best = INFINITY;
+        if (open(edge, 0, target.progress, e.samples.front().clearance, target.clearance))
+            best = std::min(best, costs[e.from] + target.progress);
+        if (open(edge, target.progress, length, target.clearance, e.samples.back().clearance))
+            best = std::min(best, costs[e.to] + length - target.progress);
+        if (edge == source.retraction.edge)
+        {
+            const bool forward = source.progress <= target.progress;
+            if (open(edge, forward ? source.progress : target.progress, forward ? target.progress : source.progress,
+                     forward ? source.clearance : target.clearance, forward ? target.clearance : source.clearance))
+                best = std::min(best, connector(source) + std::abs(target.progress - source.progress));
+        }
+        return best + connector(target);
+    }
+};
+
+struct Transfer
+{
+    Vec3 position; // world/stage units, on a surface shared by both charts
+    std::array<uint32_t, 2> charts;
+    double clearance; // meters, the smaller of both charts' clearances
+};
+
+// Radius-specific: transfer anchors and leg costs between transfers sharing a chart.
+struct TransferGraph
+{
+    struct Leg
+    {
+        uint32_t to, chart;
+        double cost;
+    };
+    std::vector<std::array<ChartSearch::Anchor, 2>> anchors; // per transfer, per charts[] side
+    std::vector<std::vector<Leg>> legs;                      // per transfer
+    std::vector<std::vector<uint8_t>> open;                  // per chart: openEdges
+};
+
+struct LayerNavigation
+{
+    std::vector<Transfer> transfers;
+    std::vector<std::vector<uint32_t>> chartTransfers; // per chart
+    std::vector<uint32_t> edgeOffsets;                 // per chart, into Map::edges
+    std::vector<std::shared_ptr<const PathIndex>> indices; // per chart boundary index
+    std::vector<std::vector<std::vector<double>>> lengths;  // per chart edgeLengths
+    mutable std::mutex mutex;
+    mutable std::map<double, std::shared_future<std::shared_ptr<const TransferGraph>>> graphs;
+};
+
+struct MultiLayerQuery
+{
+    static constexpr uint32_t missing = uint32_t(-1);
+    const Map &map;
+    const PreparedData &data;
+    const LayerNavigation &navigation;
+
+    explicit MultiLayerQuery(const Map &source) : MultiLayerQuery(source, *source.navigation_)
+    {
+    }
+    MultiLayerQuery(const Map &source, const LayerNavigation &layers)
+        : map(source), data(*source.prepared_), navigation(layers)
+    {
+    }
+    static std::shared_ptr<const LayerNavigation> prepare(const Map &map);
+    // The physical surface below/above a point: the closest by height in its column.
+    uint32_t locate(Vec3 p) const
+    {
+        if (!finite(p))
+            return missing;
+        const auto &grid = data.grid;
+        const double u = p.x, v = map.settings.up == UpAxis::Z ? p.y : p.z;
+        const double height = map.settings.up == UpAxis::Z ? p.z : p.y;
+        const double fx = (u - grid.originU) / grid.cellSize, fy = (v - grid.originV) / grid.cellSize;
+        const double x = std::floor(fx), y = std::floor(fy);
+        if (!(x >= 0 && x < grid.width && y >= 0 && y < grid.height))
+            return missing;
+        // A point on a cell edge or corner (e.g. a picked axis vertex) touches every incident
+        // column; choose among all of them, preferring the containing cell on ties.
+        constexpr double edge = 1e-6;
+        const int x0 = fx - x < edge ? -1 : 0, x1 = x + 1 - fx < edge ? 1 : 0;
+        const int y0 = fy - y < edge ? -1 : 0, y1 = y + 1 - fy < edge ? 1 : 0;
+        double best = INFINITY;
+        uint32_t selected = missing;
+        for (const int oy : {0, y0, y1})
+            for (const int ox : {0, x0, x1})
+            {
+                const double cx = x + ox, cy = y + oy;
+                if (!(cx >= 0 && cx < grid.width && cy >= 0 && cy < grid.height))
+                    continue;
+                for (const auto s : data.floors.columns[std::size_t(cy) * grid.width + std::size_t(cx)])
+                {
+                    const double d = std::abs(height - data.floors.surfaces[s].height);
+                    if (d < best)
+                    {
+                        best = d;
+                        selected = s;
+                    }
+                }
+            }
+        return selected;
+    }
+    uint32_t chartOf(Vec3 p, double radius) const
+    {
+        const auto s = locate(p);
+        if (s == missing)
+            return missing;
+        const auto &surface = data.floors.surfaces[s];
+        if (query(surface.layer).validPoint(p, radius))
+            return surface.layer;
+        // A core chart can end at an artificial seam. Use an overlapping chart
+        // that contains the same physical surface and has room for the actor.
+        for (uint32_t chart = 0; chart < map.layers.size(); ++chart)
+            if (data.layers[chart]->grid.surfaceIds[surface.column] == s && query(chart).validPoint(p, radius))
+                return chart;
+        return missing;
+    }
+    void offset(Retraction &r, uint32_t chart) const
+    {
+        if (r.edge != missing)
+            r.edge += navigation.edgeOffsets[chart];
+    }
+    bool retract(Vec3 point, Retraction &result, double radius) const
+    {
+        const auto chart = chartOf(point, radius);
+        if (chart == missing || !retractPoint(map.layers[chart], point, result, radius))
+            return false;
+        offset(result, chart);
+        return true;
+    }
+
+    std::shared_ptr<const TransferGraph> graph(double radius) const
+    {
+        std::shared_ptr<std::promise<std::shared_ptr<const TransferGraph>>> work;
+        std::shared_future<std::shared_ptr<const TransferGraph>> future;
+        {
+            std::lock_guard<std::mutex> lock(navigation.mutex);
+            const auto existing = navigation.graphs.find(radius);
+            if (existing != navigation.graphs.end())
+                future = existing->second;
+            else
+            {
+                work = std::make_shared<std::promise<std::shared_ptr<const TransferGraph>>>();
+                future = work->get_future().share();
+                navigation.graphs.emplace(radius, future);
+            }
+        }
+        if (work)
+            try
+            {
+                work->set_value(buildGraph(radius));
+            }
+            catch (...)
+            {
+                work->set_exception(std::current_exception());
+            }
+        return future.get();
+    }
+    PathQuery query(uint32_t chart) const
+    {
+        return PathQuery(map.layers[chart], navigation.indices[chart]);
+    }
+    std::shared_ptr<const TransferGraph> buildGraph(double radius) const
+    {
+        auto result = std::make_shared<TransferGraph>();
+        const auto &transfers = navigation.transfers;
+        result->anchors.resize(transfers.size());
+        result->legs.resize(transfers.size());
+        result->open.resize(map.layers.size());
+        for (uint32_t chart = 0; chart < uint32_t(map.layers.size()); ++chart)
+        {
+            const auto chartQuery = query(chart);
+            result->open[chart] = openEdges(map.layers[chart], chartQuery, navigation.lengths[chart], radius);
+            const auto &ids = navigation.chartTransfers[chart];
+            if (ids.empty())
+                continue;
+            const ChartSearch search(map.layers[chart], chartQuery, radius, result->open[chart],
+                                     navigation.lengths[chart]);
+            const auto side = [&](uint32_t id) { return transfers[id].charts[0] == chart ? 0 : 1; };
+            for (const auto id : ids)
+                if (transfers[id].clearance >= radius)
+                    result->anchors[id][side(id)] = search.anchor(transfers[id].position);
+            for (std::size_t i = 0; i < ids.size(); ++i)
+            {
+                const auto &from = result->anchors[ids[i]][side(ids[i])];
+                if (!from.valid)
+                    continue;
+                const auto costs = search.search(from);
+                for (std::size_t j = i + 1; j < ids.size(); ++j)
+                {
+                    const auto &to = result->anchors[ids[j]][side(ids[j])];
+                    if (!to.valid)
+                        continue;
+                    const double cost = search.cost(costs, from, to);
+                    if (std::isfinite(cost))
+                    {
+                        result->legs[ids[i]].push_back({ids[j], chart, cost});
+                        result->legs[ids[j]].push_back({ids[i], chart, cost});
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    bool find(Vec3 start, Vec3 goal, Path &result, const PathSettings &settings) const
+    {
+        const auto startChart = chartOf(start, settings.actorRadius), goalChart = chartOf(goal, settings.actorRadius);
+        if (startChart == missing || goalChart == missing)
+            return false;
+        const double radius = settings.actorRadius;
+        const auto transfers = graph(radius);
+        const auto count = navigation.transfers.size();
+        const auto side = [&](uint32_t id, uint32_t chart) {
+            return navigation.transfers[id].charts[0] == chart ? 0 : 1;
+        };
+
+        // Endpoint costs to the transfers of their own charts, and directly to each other.
+        const auto startQuery = query(startChart);
+        const ChartSearch startSearch(map.layers[startChart], startQuery, radius, transfers->open[startChart],
+                                      navigation.lengths[startChart]);
+        const auto a = startSearch.anchor(start);
+        if (!a.valid)
+            return false;
+        std::vector<double> fromStart(count, INFINITY), toGoal(count, INFINITY);
+        double direct = INFINITY;
+        const auto startCosts = startSearch.search(a);
+        for (const auto id : navigation.chartTransfers[startChart])
+        {
+            const auto &anchor = transfers->anchors[id][side(id, startChart)];
+            if (anchor.valid)
+                fromStart[id] = startSearch.cost(startCosts, a, anchor);
+        }
+        {
+            const auto goalQuery = query(goalChart);
+            const ChartSearch goalSearch(map.layers[goalChart], goalQuery, radius, transfers->open[goalChart],
+                                         navigation.lengths[goalChart]);
+            const auto b = goalSearch.anchor(goal);
+            if (!b.valid)
+                return false;
+            if (goalChart == startChart)
+                direct = startSearch.cost(startCosts, a, b);
+            const auto goalCosts = goalSearch.search(b);
+            for (const auto id : navigation.chartTransfers[goalChart])
+            {
+                const auto &anchor = transfers->anchors[id][side(id, goalChart)];
+                if (anchor.valid)
+                    toGoal[id] = goalSearch.cost(goalCosts, b, anchor);
+            }
+        }
+
+        // Dijkstra over {start, goal, transfers}. A leg whose exact ECM path fails (the costs use
+        // sampled clearances) is excluded and the search repeated.
+        const uint32_t startNode = uint32_t(count), goalNode = startNode + 1;
+        std::set<std::tuple<uint32_t, uint32_t, uint32_t>> banned; // (lower node, higher node, chart)
+        const auto allowed = [&](uint32_t u, uint32_t v, uint32_t chart) {
+            return !banned.count({std::min(u, v), std::max(u, v), chart});
+        };
+        const auto position = [&](uint32_t node) {
+            return node == startNode ? start : node == goalNode ? goal : navigation.transfers[node].position;
+        };
+        for (int attempt = 0; attempt < 16; ++attempt)
+        {
+            std::vector<double> costs(count + 2, INFINITY);
+            std::vector<uint32_t> previous(count + 2, missing), previousChart(count + 2, missing);
+            using Item = std::pair<double, uint32_t>;
+            std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
+            const auto relax = [&](uint32_t from, uint32_t to, uint32_t chart, double cost) {
+                if (std::isfinite(cost) && cost < costs[to] && allowed(from, to, chart))
+                {
+                    costs[to] = cost;
+                    previous[to] = from;
+                    previousChart[to] = chart;
+                    queue.push({cost, to});
+                }
+            };
+            costs[startNode] = 0;
+            relax(startNode, goalNode, startChart, direct);
+            for (uint32_t id = 0; id < count; ++id)
+                relax(startNode, id, startChart, fromStart[id]);
+            while (!queue.empty())
+            {
+                const auto [cost, node] = queue.top();
+                queue.pop();
+                if (node == goalNode)
+                    break;
+                if (cost > costs[node])
+                    continue;
+                for (const auto &leg : transfers->legs[node])
+                    relax(node, leg.to, leg.chart, cost + leg.cost);
+                relax(node, goalNode, goalChart, cost + toGoal[node]);
+            }
+            if (!std::isfinite(costs[goalNode]))
+                return false;
+            std::vector<uint32_t> nodes{goalNode};
+            while (nodes.back() != startNode)
+                nodes.push_back(previous[nodes.back()]);
+            std::reverse(nodes.begin(), nodes.end());
+
+            Path path;
+            bool failed = false;
+            for (std::size_t i = 1; i < nodes.size() && !failed; ++i)
+            {
+                const auto chart = previousChart[nodes[i]];
+                PathSettings legSettings = settings;
+                const std::size_t used = path.points.empty() ? 0 : path.points.size() - 1;
+                if (settings.maxPoints < used + 2)
+                    throw std::length_error("Multi-layer path sampling exceeds maxPoints.");
+                legSettings.maxPoints = settings.maxPoints - used;
+                Path leg;
+                const auto legQuery = query(chart);
+                if (!routeChart(map.layers[chart], legQuery, &transfers->open[chart], &navigation.lengths[chart],
+                                position(nodes[i - 1]), position(nodes[i]), leg, legSettings))
+                {
+                    banned.insert({std::min(nodes[i - 1], nodes[i]), std::max(nodes[i - 1], nodes[i]), chart});
+                    failed = true;
+                    break;
+                }
+                offset(leg.startRetraction, chart);
+                offset(leg.goalRetraction, chart);
+                if (path.points.empty())
+                {
+                    path = std::move(leg);
+                    continue;
+                }
+                // Join at the transfer point: both legs end/start exactly there.
+                path.points.insert(path.points.end(), leg.points.begin() + 1, leg.points.end());
+                path.length += leg.length;
+                path.goalRetraction = leg.goalRetraction;
+                path.startOnAxisIndex = path.goalOnAxisIndex = std::size_t(-1);
+            }
+            if (failed)
+                continue;
+            result = std::move(path);
+            return true;
+        }
+        return false;
+    }
+};
+
+std::shared_ptr<const LayerNavigation> buildLayerNavigation(const Map &map)
+{
+    return MultiLayerQuery::prepare(map);
+}
+
+std::shared_ptr<const LayerNavigation> MultiLayerQuery::prepare(const Map &map)
+{
+    auto navigation = std::make_shared<LayerNavigation>();
+    const auto &data = *map.prepared_;
+    const auto charts = uint32_t(map.layers.size());
+    navigation->chartTransfers.resize(charts);
+    for (uint32_t chart = 0, offset = 0; chart < charts; ++chart)
+    {
+        navigation->edgeOffsets.push_back(offset);
+        offset += uint32_t(map.layers[chart].edges.size());
+    }
+    // Candidates: surfaces in a chart's overlap band (thus in two charts), inside both charts'
+    // free space, scored by the smaller of both clearances.
+    std::vector<PathQuery> queries;
+    queries.reserve(charts);
+    for (const auto &layer : map.layers)
+    {
+        navigation->indices.push_back(std::make_shared<const PathIndex>(layer));
+        queries.emplace_back(layer, navigation->indices.back());
+        navigation->lengths.push_back(edgeLengths(layer, queries.back()));
+    }
+    struct Candidate
+    {
+        double clearance;
+        Vec3 position;
+        Point plane;
+    };
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<Candidate>> overlaps;
+    const double units = map.settings.metersPerUnit;
+    // Free space per surface: present in both charts' grids and not in a forbidden area. (Testing
+    // the contour polygons instead would scan every boundary segment per cell.)
+    std::vector<uint8_t> forbidden(data.floors.surfaces.size());
+    for (std::size_t a = 0; a < data.areaNumbers.size(); ++a)
+        if (std::find(map.forbiddenAreas.begin(), map.forbiddenAreas.end(), data.areaNumbers[a]) !=
+            map.forbiddenAreas.end())
+            for (const auto s : data.areaCells[a])
+                forbidden[s] = 1;
+    for (uint32_t chart = 0; chart < charts; ++chart)
+    {
+        const auto &grid = data.layers[chart]->grid;
+        const double minimum = 2 * grid.cellSize * units;
+        // Transfer placement needs no voxel precision: score cells on a ~0.2 m lattice.
+        const auto stride = std::size_t(std::max(1.0, std::round(0.2 / (grid.cellSize * units))));
+        for (std::size_t column = 0; column < grid.surfaceIds.size(); ++column)
+        {
+            if ((column % grid.width) % stride || (column / grid.width) % stride)
+                continue;
+            const auto s = grid.surfaceIds[column];
+            if (s == uint32_t(-1) || forbidden[s])
+                continue;
+            const auto core = data.floors.surfaces[s].layer;
+            if (core == chart)
+                continue;
+            const double u = grid.originU + (double(column % grid.width) + 0.5) * grid.cellSize;
+            const double v = grid.originV + (double(column / grid.width) + 0.5) * grid.cellSize;
+            const Point plane{u * units, v * units};
+            const double band = queries[chart].clearance(plane);
+            if (band < minimum)
+                continue;
+            const double clearance = std::min(band, queries[core].clearance(plane));
+            if (clearance < minimum)
+                continue;
+            const double h = data.floors.surfaces[s].height;
+            const Vec3 position = map.settings.up == UpAxis::Z ? Vec3{u, v, h} : Vec3{u, h, v};
+            overlaps[{std::min(chart, core), std::max(chart, core)}].push_back({clearance, position, plane});
+        }
+    }
+    // Greedy selection by clearance. A selected point suppresses candidates within its clearance
+    // diameter (or a minimum spacing), so a wide connection gets one central transfer while a long
+    // seam gets one every few meters.
+    constexpr double spacing = 2.0; // meters
+    for (auto &[pair, candidates] : overlaps)
+    {
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+            if (a.clearance != b.clearance)
+                return a.clearance > b.clearance;
+            return a.plane.x != b.plane.x ? a.plane.x < b.plane.x : a.plane.y < b.plane.y;
+        });
+        // Bucket selected points by the largest suppression distance (the first, best candidate's).
+        const double bucket = std::max(spacing, 2 * candidates.front().clearance);
+        std::unordered_map<uint64_t, std::vector<const Candidate *>> selected;
+        const auto key = [&](long long x, long long y) { return (uint64_t(uint32_t(x)) << 32) | uint32_t(y); };
+        for (const auto &candidate : candidates)
+        {
+            const auto bx = (long long)std::floor(candidate.plane.x / bucket);
+            const auto by = (long long)std::floor(candidate.plane.y / bucket);
+            bool near = false;
+            for (long long y = by - 1; y <= by + 1 && !near; ++y)
+                for (long long x = bx - 1; x <= bx + 1 && !near; ++x)
+                {
+                    const auto found = selected.find(key(x, y));
+                    if (found == selected.end())
+                        continue;
+                    for (const auto *other : found->second)
+                    {
+                        const double reach = std::max(spacing, 2 * other->clearance);
+                        if (distance2(candidate.plane, other->plane) < reach * reach)
+                        {
+                            near = true;
+                            break;
+                        }
+                    }
+                }
+            if (near)
+                continue;
+            selected[key(bx, by)].push_back(&candidate);
+            const auto id = uint32_t(navigation->transfers.size());
+            navigation->transfers.push_back({candidate.position, {pair.first, pair.second}, candidate.clearance});
+            navigation->chartTransfers[pair.first].push_back(id);
+            navigation->chartTransfers[pair.second].push_back(id);
+        }
+    }
+    MultiLayerQuery(map, *navigation).graph(map.settings.actorRadius);
+    return navigation;
+}
 } // namespace detail
+
+void preparePathQueries(const Map &map, double actorRadius)
+{
+    validate(map, actorRadius);
+    if (!map.layers.empty())
+        detail::MultiLayerQuery(map).graph(actorRadius);
+}
 
 bool retractPoint(const Map &map, const Vec3 &point, Retraction &result, double actorRadius)
 {
     result = {};
     validate(map, actorRadius);
+    if (!map.layers.empty())
+        return detail::MultiLayerQuery(map).retract(point, result, actorRadius);
     Retraction candidate;
     if (!detail::PathQuery(map).retract(point, candidate, actorRadius))
         return false;
@@ -664,7 +1299,79 @@ bool findPath(const Map &map, const Vec3 &start, const Vec3 &goal, Path &result,
         (settings.smoothingMethod != SmoothingMethod::Corridor &&
          settings.smoothingMethod != SmoothingMethod::NeighborAverage))
         throw std::invalid_argument("Averaging requires positive spacing, relaxation in (0,2], and at most 10000 iterations.");
-    detail::PathQuery query(map);
+    if (!map.layers.empty())
+        return detail::MultiLayerQuery(map).find(start, goal, result, settings);
+    const detail::PathQuery query(map);
+    return detail::routeChart(map, query, nullptr, nullptr, start, goal, result, settings);
+}
+
+namespace detail
+{
+std::vector<std::vector<double>> edgeLengths(const Map &map, const PathQuery &query)
+{
+    std::vector<std::vector<double>> curves(map.edges.size());
+    for (std::size_t e = 0; e < map.edges.size(); ++e)
+    {
+        const auto &samples = map.edges[e].samples;
+        auto &distances = curves[e];
+        distances.resize(samples.size());
+        for (std::size_t i = 1; i < samples.size(); ++i)
+            distances[i] = distances[i - 1] + query.distance(samples[i - 1].position, samples[i].position);
+    }
+    return curves;
+}
+
+// The polyline of an edge between two arc-length positions (in either order).
+std::vector<Vec3> clipEdge(const Map &map, const std::vector<double> &d, uint32_t edge, double begin, double end)
+{
+    const auto &samples = map.edges[edge].samples;
+    const auto pointAt = [&](double s) {
+        if (s <= 0)
+            return samples.front().position;
+        if (s >= d.back())
+            return samples.back().position;
+        const auto i = std::size_t(std::upper_bound(d.begin(), d.end(), s) - d.begin());
+        return blend(samples[i - 1].position, samples[i].position, (s - d[i - 1]) / (d[i] - d[i - 1]));
+    };
+    const bool reverse = end < begin;
+    if (reverse)
+        std::swap(begin, end);
+    std::vector<Vec3> points{pointAt(begin)};
+    for (std::size_t i = 1; i + 1 < d.size(); ++i)
+        if (d[i] > begin + epsilon && d[i] < end - epsilon)
+            points.push_back(samples[i].position);
+    points.push_back(pointAt(end));
+    if (reverse)
+        std::reverse(points.begin(), points.end());
+    return points;
+}
+
+bool clearPolyline(const PathQuery &query, const std::vector<Vec3> &points, double radius)
+{
+    for (std::size_t j = 1; j < points.size(); ++j)
+        if (!query.clear(query.plane(points[j - 1]), query.plane(points[j]), radius))
+            return false;
+    return true;
+}
+
+// Whole edges wide enough for a radius, exactly as routeChart tests edges no endpoint splits.
+std::vector<uint8_t> openEdges(const Map &map, const PathQuery &query, const std::vector<std::vector<double>> &curves,
+                               double radius)
+{
+    std::vector<uint8_t> open(map.edges.size());
+    for (uint32_t edge = 0; edge < map.edges.size(); ++edge)
+    {
+        const auto &d = curves[edge];
+        open[edge] = d.size() >= 2 && d.back() > epsilon &&
+                     clearPolyline(query, clipEdge(map, d, edge, 0, d.back()), radius);
+    }
+    return open;
+}
+
+bool routeChart(const Map &map, const PathQuery &query, const std::vector<uint8_t> *open,
+                const std::vector<std::vector<double>> *lengths, const Vec3 &start, const Vec3 &goal, Path &result,
+                const PathSettings &settings)
+{
     if (!query.validPoint(start, settings.actorRadius) || !query.validPoint(goal, settings.actorRadius))
         return false;
     const auto a = query.lift(query.plane(start), map.stats.floorHeight);
@@ -682,46 +1389,16 @@ bool findPath(const Map &map, const Vec3 &start, const Vec3 &goal, Path &result,
         !query.retract(b, path.goalRetraction, settings.actorRadius))
         return false;
 
-    struct Curve
-    {
-        std::vector<double> distances;
-    };
-    std::vector<Curve> curves(map.edges.size());
-    for (std::size_t e = 0; e < map.edges.size(); ++e)
-    {
-        const auto &samples = map.edges[e].samples;
-        auto &distances = curves[e].distances;
-        distances.resize(samples.size());
-        for (std::size_t i = 1; i < samples.size(); ++i)
-            distances[i] = distances[i - 1] + query.distance(samples[i - 1].position, samples[i].position);
-    }
+    std::vector<std::vector<double>> computed;
+    if (!lengths)
+        computed = edgeLengths(map, query);
+    const auto &curves = lengths ? *lengths : computed;
     const auto progress = [&](const Retraction &r) {
-        const auto &d = curves[r.edge].distances;
+        const auto &d = curves[r.edge];
         return d[r.segment] + (d[r.segment + 1] - d[r.segment]) * r.parameter;
     };
-    const auto pointAt = [&](uint32_t edge, double s) {
-        const auto &d = curves[edge].distances;
-        const auto &samples = map.edges[edge].samples;
-        if (s <= 0)
-            return samples.front().position;
-        if (s >= d.back())
-            return samples.back().position;
-        const auto i = std::size_t(std::upper_bound(d.begin(), d.end(), s) - d.begin());
-        return blend(samples[i - 1].position, samples[i].position, (s - d[i - 1]) / (d[i] - d[i - 1]));
-    };
     const auto clip = [&](uint32_t edge, double begin, double end) {
-        const bool reverse = end < begin;
-        if (reverse)
-            std::swap(begin, end);
-        std::vector<Vec3> points{pointAt(edge, begin)};
-        const auto &d = curves[edge].distances;
-        for (std::size_t i = 1; i + 1 < d.size(); ++i)
-            if (d[i] > begin + epsilon && d[i] < end - epsilon)
-                points.push_back(map.edges[edge].samples[i].position);
-        points.push_back(pointAt(edge, end));
-        if (reverse)
-            std::reverse(points.begin(), points.end());
-        return points;
+        return clipEdge(map, curves[edge], edge, begin, end);
     };
     struct Arc
     {
@@ -745,7 +1422,7 @@ bool findPath(const Map &map, const Vec3 &start, const Vec3 &goal, Path &result,
     for (uint32_t edge = 0; edge < map.edges.size(); ++edge)
     {
         const auto &e = map.edges[edge];
-        const auto &d = curves[edge].distances;
+        const auto &d = curves[edge];
         if (d.size() < 2 || d.back() <= epsilon)
             continue;
         std::vector<std::pair<double, uint32_t>> cuts{{0, e.from}, {d.back(), e.to}};
@@ -767,10 +1444,10 @@ bool findPath(const Map &map, const Vec3 &start, const Vec3 &goal, Path &result,
         {
             const auto [begin, from] = unique[i - 1];
             const auto [end, to] = unique[i];
-            const auto points = clip(edge, begin, end);
-            bool clear = true;
-            for (std::size_t j = 1; j < points.size() && clear; ++j)
-                clear = query.clear(query.plane(points[j - 1]), query.plane(points[j]), settings.actorRadius);
+            // Edges no endpoint splits may use the radius' precomputed result.
+            const bool clear = open && unique.size() == 2 ?
+                                   (*open)[edge] != 0 :
+                                   clearPolyline(query, clip(edge, begin, end), settings.actorRadius);
             if (clear)
             {
                 adjacency[from].push_back({to, edge, begin, end});
@@ -876,4 +1553,5 @@ bool findPath(const Map &map, const Vec3 &start, const Vec3 &goal, Path &result,
     result = std::move(path);
     return true;
 }
+} // namespace detail
 } // namespace ecm

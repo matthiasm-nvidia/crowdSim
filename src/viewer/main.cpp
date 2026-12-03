@@ -782,12 +782,13 @@ int run(const Options &options)
                 const auto &prep = ecmCache->scene().stats();
                 char text[512];
                 std::snprintf(text, sizeof(text),
-                    "%zu vertices, %zu edges\n%d x %d cells of %.3f m, %zu on the floor\n"
+                    "%zu vertices, %zu edges\n%d x %d cells of %.3f m, %zu walkable surfaces\n"
+                    "%zu layers, %zu surface links between layers\n"
                     "%zu boundary loops, %zu segments\n"
                     "Prepare: voxels %.0f ms, floor %.0f ms, areas %.0f ms\n"
                     "Variant: mask %.1f ms, outline %.1f ms, Voronoi %.1f ms, graph %.1f ms",
                     ecmMap->vertices.size(), ecmMap->edges.size(), s.gridWidth, s.gridHeight, s.cellSize,
-                    s.walkableCells, s.boundaryLoops, s.boundarySegments, prep.rasterizeMs, prep.floorMs,
+                    s.walkableCells, s.layerCount, s.portalCount, s.boundaryLoops, s.boundarySegments, prep.rasterizeMs, prep.floorMs,
                     prep.areaRasterizeMs, s.maskMs, s.contourMs, s.voronoiMs, s.graphMs);
                 ecmInfo = text;
                 std::printf("ECM: %s\n", ecmInfo.c_str());
@@ -818,10 +819,13 @@ int run(const Options &options)
                 settings.averagingSpacing = pathAveragingSpacing;
                 settings.averagingRelaxation = pathAveragingRelaxation;
                 settings.averagingIterations = std::size_t(pathAveragingIterations);
+                const auto queryStart = std::chrono::steady_clock::now();
                 if (ecm::findPath(*ecmMap, pathStart, pathGoal, path, settings))
                 {
                     char info[128];
-                    std::snprintf(info, sizeof(info), "%.2f m, %zu samples", path.length, path.points.size());
+                    const double queryMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - queryStart).count();
+                    std::snprintf(info, sizeof(info), "%.2f m, %zu samples, %.2f ms", path.length, path.points.size(), queryMs);
                     pathInfo = info;
                     ecmPath = std::move(path);
                     std::printf("Path: %s\n", pathInfo.c_str());

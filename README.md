@@ -61,12 +61,15 @@ and any value `>= 1` allows entry with that traversal cost. All other values,
 including zero, NaN and infinity, are rejected. Weight vectors follow the sorted,
 unique IDs returned by `PreparedScene::areaNumbers()`; IDs are not vector indices.
 
-### Preprocess the floor once
+### Preprocess walkable surfaces once
 
 `ecm::prepare(physicalMesh, settings, areas)` performs the expensive triangle
-voxelization and walkable-floor analysis once. It retains the selected floor's
-heights and physical walkability, plus sparse lists of covered cells for each
-area. Marker triangles are projected onto this floor's horizontal plane. Every
+voxelization and walkable-floor analysis once. It retains all standable surfaces,
+including disconnected floors and ground beneath platforms, their heights and
+valid neighbor connections, plus sparse lists of covered cells for each
+area. Marker triangles are associated with the nearest physical surface in height
+within their horizontal footprints, so an upper-floor marker does not also mark
+the ground below. Every
 cell touching a footprint is included conservatively, even for subcell-width
 markers. Overlaps retain membership in each area, and repeated IDs are combined.
 The preparation is immutable and can be shared by worker threads.
@@ -134,6 +137,101 @@ actor height, slope, step, cell size/budget, up axis or scene units change. Acto
 with different floor-analysis settings need separate preparations. Radius changes
 can reuse the geometry; apply the actor's radius when testing corridor clearance.
 
+### Multiple floors and stairs
+
+Walkable surfaces are partitioned into planar navigation layers, with at most one
+surface per horizontal cell in each layer. Layers can contain varying elevations:
+stairs and ramps need no authored floor IDs. Neighbor connections require the
+configured step height and actor headroom, and remain available when connected
+surfaces occupy different layers. Unconnected stacked floors remain separate.
+
+Components that connect to nothing else are kept only if their area reaches
+`BuildSettings::minIslandArea` (10 m² by default); the largest component is always
+kept. This drops table tops, pillar caps and the inside of small closed shells while
+retaining e.g. elevator-only floors. Larger hollow shells still produce an
+inaccessible interior floor. Set it to 0 to keep every walkable surface.
+
+Each layer's ECM is built on a *chart*: the layer plus an overlap band of up to
+`BuildSettings::layerOverlap` (3 m) across its seams onto connected surfaces of
+other layers. A seam is therefore never a wall inside the overlap.
+
+`Map::layers` contains the individual chart ECMs for a multi-layer map; it is empty
+for the usual single-layer case. The top-level vertex, edge and boundary vectors
+concatenate the chart ECMs for existing overlay consumers, so overlaps appear in
+two charts. `BuildStats::layerCount`
+counts navigation layers and `portalCount` counts traversable cell-neighbor links
+between them. Layer IDs remain stable across area-permission variants.
+
+Queries select the closest physical surface to each endpoint's height before
+applying permissions. A forbidden upper-floor endpoint cannot fall through to an
+allowed lower floor. Picking returns the nearest positive ray hit across all
+retained surfaces, so ground and platform can both be selected from suitable views.
+
+Routes between layers change charts at *transfer points*: positions in a chart
+overlap with the most clearance in both charts (one per connection, or one every
+few meters along a long seam). A query searches the endpoints' chart medial axes
+together with precomputed axis distances between transfer points, then builds
+each leg with the ordinary single-chart ECM query. Every leg is a medial-axis path
+(or a smoothed one, with the same Corridor/NeighborAverage settings), and legs
+join at transfer points. A transfer point is usable only by actors no wider than
+its clearance, so `layerOverlap` should exceed about twice the largest actor
+radius that must change layers. Layer-changing routes publish no axis attachment
+indices (`startOnAxisIndex` and `goalOnAxisIndex` are `std::size_t(-1)`); their
+retractions describe the first and last leg.
+
+Map construction prepares the transfer graph for `BuildSettings::actorRadius`.
+Before spawning actors of other sizes, call `ecm::preparePathQueries(map, radius)`
+for each distinct radius, in meters, during setup or on a loading worker. Actors
+with the same radius share that preparation; they do not share path results.
+An unprepared radius is built synchronously on its first query. The cache uses
+exact radii and keeps each preparation for the map's lifetime, so prefer shared
+actor size classes when planning memory use. Map copies share the cache, and
+concurrent queries use separate scratch state. Single-layer ECM queries need no
+additional radius preparation.
+
+`scenes/stairs.usdc` exercises a platform reached by stairs above the ground floor.
+Check routes up and down the stairs, and select overlapping ground/platform
+positions to verify that identical horizontal coordinates remain distinct.
+
+`scenes/twoFloorWarehouse.usda` (Z-up, meters) is a 40 x 24 m hall with a full-width
+upper floor at 4 m over its north half (y 12-24, guard rails along the open edge),
+reached by two straight stairs at the west (x 2-4) and east (x 36-38) ends. Racks
+stand on both floors; those under the upper floor lack headroom on top, and the
+others have tops smaller than `minIslandArea`, so neither becomes a walkable island.
+A loading door in the west wall leads to an outdoor apron. Area 1 marks the ground
+in front of the east stair and area 2 the west stair. Routes take the nearer stair;
+forbidding one area reroutes over the other stair, and forbidding both disconnects
+the floors. Stacked test endpoints: `(10, 16.3, 0)` below and `(10, 17.6, 4)` above.
+
+#### Known limitations
+
+- **Voxel validation:** explicit voxel validation of accepted routes was removed;
+  routes are now checked against chart contours. Tight landings, thin walls and
+  overlapping floors need strong regression coverage to catch geometric shortcuts
+  or invalid connections.
+- **Memory and cache growth:** dense per-layer grids and allocation-heavy column
+  and neighbor lists remain. The radius cache uses exact `double` keys, retains
+  preparations for the map's lifetime and has no eviction policy. Memory use can
+  grow substantially with scene size, layer count and many distinct actor radii.
+- **Hollow shells:** an unconnected component of at least `minIslandArea` is kept
+  even when it is the inaccessible inside of a closed mesh (e.g. the 60 m² interior
+  of the hollow platform in the ramp test). The heightfield ignores triangle facing,
+  so inside and outside cannot be told apart reliably.
+- **Bends at transfer points:** with `smooth = true`, each leg of a layer-changing
+  route is smoothed on its own chart, so the route can bend at the transfer point
+  where two legs join.
+- **Actor radius:** a transfer point is usable only by actors whose radius fits its
+  clearance in both charts. That clearance is bounded by about half of
+  `layerOverlap`, so actors wider than that cannot change layers.
+- **Transfer spacing:** along a long seam, transfer points are about 2 m apart (more
+  where clearance is larger), so a route crossing the seam may detour sideways by up
+  to about half that spacing.
+- **Leg cost estimates:** the search ranks legs using sampled axis clearances. If a
+  leg's exact ECM path then fails, that leg is excluded and the search repeats (up
+  to 16 times) before the query returns `false`.
+- **Duplicated overlays:** the top-level `Map` vertices, edges and boundaries
+  concatenate the chart ECMs, so the viewer draws overlap regions once per chart.
+
 ### Viewer and example scene
 
 Open `scenes/stairs.usdc` and click **Create ECM**. It contains area IDs 1 and 2.
@@ -176,14 +274,16 @@ query.turnRadius = 0.75;   // maximum corner trim distance, in meters; zero disa
 if (ecm::findPath(map, start, goal, path, query))
 {
     // path.points are world-space positions in stage units; path.length is in meters.
-    // Retractions remain available even when the smooth path bypasses them.
+    // ECM routes retain retractions even when smoothing bypasses them.
+    // Check edge != uint32_t(-1): coincident endpoints have no retractions.
     auto APrime = path.startRetraction.position;
     auto BPrime = path.goalRetraction.position;
 }
 ```
 
 Endpoints must be inside the selected map's free space and satisfy the requested
-radius. They are vertically projected onto its prepared floor. Outside/forbidden
+radius. They are vertically projected onto the physical surface nearest their
+input height. Outside/forbidden
 endpoints, insufficient clearance, and disconnected components return `false` and
 clear the output. Attachments can lie inside an edge or at a graph junction; queries
 on the same edge use its usable interval instead of requiring its wall endpoint
@@ -196,7 +296,7 @@ the builder's existing sampled approximation: smaller output spacing densifies i
 without changing the underlying curve approximation. `PathSettings::maxPoints`
 defaults to one million and raises `std::length_error` if sampling exceeds that
 budget (including intermediate corridor/rounding samples); invalid settings raise `std::invalid_argument`. Coincident projected
-endpoints return one point and zero length without computing retractions.
+endpoints on the same surface return one point and zero length without computing retractions.
 
 Smooth mode uses the empty-disk interpretation of ECM's nearest-obstacle spokes.
 Along the axis route and its endpoint connectors, the boundary index evaluates
@@ -296,8 +396,8 @@ setting the start and goal (start, goal, start, ...). Each terrain hit updates a
 green start or red goal marker and recomputes the path automatically. The panel
 shows which endpoint the next click will set. Misses and clicks on the UI do not
 advance the sequence; clearing the ECM or loading a scene resets it to start.
-Picking uses the prepared physical floor's cell heights, including slopes and
-holes, rather than a flat plane. It ignores area-marker meshes and debug overlays;
+Picking uses all prepared physical surface heights, including overlapping floors,
+slopes and holes, rather than a flat plane. It ignores area-marker meshes and debug overlays;
 a forbidden location can still be marked, in which case the path query reports
 no route. Create the ECM first to prepare the terrain for picking.
 
@@ -307,6 +407,10 @@ no route. Create the ECM first to prepare the terrain for picking.
 build.bat -DCROWDSIM_BUILD_PROFILER=ON
 build\Release\ecm_profile.exe scenes\warehouseNoRoof.usd 5
 build\Release\ecm_profile.exe scenes\stairs.usdc 5 --area-variants
+build\Release\ecm_profile.exe scenes\stairs.usdc 1 --multifloor-check
+build\Release\ecm_profile.exe scenes\stairs.usdc 1 --path-profile 5.057426 -3.114924 .039915 5.057426 -3.114924 3.614216 --path-batch 100
+build\Release\ecm_profile.exe scenes\twoFloorWarehouse.usda 1 --multifloor-check
+build\Release\ecm_profile.exe scenes\twoFloorWarehouse.usda 1 --path-profile 10 16.3 0 10 17.6 4 --path-batch 100
 ```
 
 The CPU-only profiler separates scene loading/extraction, voxelization, floor
@@ -315,6 +419,17 @@ graph conversion. `--area-variants` prepares the scene once and measures cache
 misses and hits with different positive weights. Only this explicit profiling mode
 enumerates all combinations, and it is limited to eight areas; production caching
 is always lazy. Each repeat uses a fresh cache against the same prepared floor.
+`--multifloor-check` requires multiple navigation layers and verifies routes in
+both directions between overlapping surfaces with actor headroom between them.
+It prints the selected endpoints and route lengths. Cached-boundary profiling
+constructs each layer separately before combining counts.
+
+`--path-profile` accepts six world-space endpoint coordinates and times path queries
+separately from loading and map construction. `--path-batch 100` tests 100 distinct
+endpoint pairs and reports total, median, p95 and worst query times. The batch
+covers axis and corridor modes in both directions; `--path-average` also includes
+neighbor averaging, which is more expensive. The viewer displays query time next
+to path length and sample count.
 
 The warehouse baseline (Release, 5 cm cells, 30.96 million triangles) took roughly
 5.3-9.8 seconds per full build across two profiling batches, with about 88% spent
@@ -325,9 +440,13 @@ and building permission variants on a worker; they are not a frame-time guarante
 variant's `Map::stats` reports mask/boundary/Voronoi/graph costs with preprocessing
 times set to zero.
 
-On `stairs.usdc`, the prepared floor and two area masks took about 12 ms. Across
-five Release repeats, the four permission variants took about 1.7-3.2 ms on a cache
-miss; repeated requests with different positive costs reused the same map in about
-0.001 ms. On the warehouse, the new prepared-floor path took 89-99 ms per miss
-(including boundary extraction and graph conversion), versus seconds for a full
-rebuild. These are measurements on the development machine, not timing guarantees.
+With chart overlaps and transfer points, the stairs scene took about 45-60 ms to
+prepare and build, including the default-radius transfer graph. A batch of 100
+distinct ground-to-platform queries took about 8 ms in axis mode and 35 ms with
+corridor smoothing (medians 0.075 ms and 0.33 ms). The warehouse full build took
+about 6.9 seconds (5 layers, 432 transfer points; the transfer graph about 0.15 s),
+and 100 ground-to-upper-floor queries had medians of 3.6 ms in axis mode and 5.3 ms
+with corridor smoothing. The earlier voxel-roadmap design took 415 ms (stairs) and
+23.3 s (warehouse) to build. Radius preparations consume memory per distinct radius,
+so warm shared actor size classes during scene setup. These are development-machine
+measurements, not frame-time guarantees.
