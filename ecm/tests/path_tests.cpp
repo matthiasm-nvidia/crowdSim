@@ -4,6 +4,7 @@
 #include <ecm/Ecm.h>
 #include <limits>
 #include <stdexcept>
+#include "../src/MotionClearance.h"
 
 namespace
 {
@@ -306,6 +307,46 @@ void smoothRoutes()
     for (auto p : path.points)
         expect(std::abs(p.z - p.x * 0.1) < 0.03, "Smoothed samples follow floor heights, not a flat shortcut.");
 }
+void indexedContainment()
+{
+    ecm::Map map;map.settings=config();
+    const auto box=[&](double x0,double y0,double x1,double y1) {
+        map.boundary.push_back({{x0,y0,0},{x1,y0,0},{x1,y1,0},{x0,y1,0}});
+    };
+    box(0,0,40,40);
+    for(int y=0;y<8;++y)for(int x=0;x<8;++x)box(1+x*5,1+y*5,3+x*5,3+y*5);
+    box(1.5,1.5,2.5,2.5); // A walkable island nested inside a hole.
+    map.boundary.push_back({{42,0,0},{46,4,0},{42,8,0}}); // A disjoint slanted region.
+    const auto reference=[&](ecm::Vec3 p) {
+        bool inside=false;
+        for(const auto &loop:map.boundary)for(std::size_t i=0,j=loop.size()-1;i<loop.size();j=i++)
+        {
+            const auto a=loop[j],b=loop[i];
+            if((a.y>p.y)!=(b.y>p.y)&&p.x<a.x+(p.y-a.y)*(b.x-a.x)/(b.y-a.y))inside=!inside;
+            const double dx=b.x-a.x,dy=b.y-a.y;
+            const double t=std::clamp(((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy),0.0,1.0);
+            if(std::hypot(p.x-a.x-t*dx,p.y-a.y-t*dy)<.05)return false;
+        }
+        return inside;
+    };
+    for(bool yUp:{false,true})
+    {
+        auto queryMap=map;
+        if(yUp)
+        {
+            queryMap.settings.up=ecm::UpAxis::Y;queryMap.settings.metersPerUnit=.01;
+            for(auto &loop:queryMap.boundary)for(auto &p:loop)p={p.x*100,0,p.y*100};
+        }
+        const auto index=ecm::detail::motionIndex(queryMap);
+        for(int y=-2;y<=82;++y)for(int x=-2;x<=94;++x)
+        {
+            const ecm::Vec3 p{x*.5,y*.5,0};
+            const auto point=yUp?ecm::Vec3{p.x*100,0,p.y*100}:p;
+            expect(ecm::detail::motionClear(index,queryMap.settings,point,point,.05)==reference(p),
+                   "Indexed containment preserves holes, nested islands, disjoint regions and vertex-height ray crossings.");
+        }
+    }
+}
 void closedAxisCycle()
 {
     // A junction-free cycle is a self-loop edge. The shortest route here crosses
@@ -432,6 +473,7 @@ int main()
         openRoom();
         areasAndClearance();
         unitsAndSampling();
+        indexedContainment();
         closedAxisCycle();
         smoothRoutes();
         noSmoothingBacktracking();

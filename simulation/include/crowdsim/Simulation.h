@@ -5,7 +5,7 @@
 
 namespace crowdsim
 {
-enum class ActorStatus { Walking, Arrived, Blocked };
+enum class ActorStatus { Walking, Arrived, Blocked, Waiting };
 struct ActorSettings
 {
     double radius = 0.3, height = 1.8; // meters; height includes both hemispheres
@@ -16,7 +16,7 @@ struct Actor
     ecm::GroundLocation ground; // feet, not capsule center
     ecm::Vec3 velocity; // meters/second, including stair height changes
     double speed = 0; // horizontal speed, m/s
-    double distance = 0; // horizontal route progress, meters
+    double distance = 0; // horizontal meters: route progress in Simulation, distance traveled in Crowd
     ActorStatus status = ActorStatus::Walking;
 };
 

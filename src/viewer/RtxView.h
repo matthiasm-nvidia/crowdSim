@@ -9,6 +9,13 @@
 
 namespace viewer
 {
+struct ActorInstance
+{
+    uint64_t id = 0;
+    ecm::Vec3 feet;
+    double radius = 0.3, height = 1.8; // meters, total capsule height
+    bool arrived = false;
+};
 class RtxView
 {
   public:
@@ -53,6 +60,8 @@ class RtxView
     // Persistent capsule mesh; only its transform changes during movement. Null removes it.
     // Feet are in stage units, dimensions in meters.
     void setActor(const ecm::Vec3 *feet, double radius = 0.3, double height = 1.8, double metersPerUnit = 1);
+    // One geometry layer; transforms/colors are batched into one stage update per frame.
+    void setActors(const std::vector<ActorInstance> &actors, double metersPerUnit);
     // Runtime-only marker visibility. Showing restores each marker's authored visibility.
     // USD data and semantic area extraction are unaffected.
     void setAreaMarkersVisible(bool visible);

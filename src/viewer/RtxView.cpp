@@ -131,9 +131,65 @@ struct Scene
     std::string path;
     stage::ReferencedLayer overlay;
     stage::ReferencedLayer actorLayer;
-    ovstage_query_handle_t actor = OVSTAGE_INVALID_QUERY_HANDLE;
-    double actorRadius = 0, actorHeight = 0;
-    std::optional<ecm::Vec3> actorFeet;
+    // One ordered path-list query addresses every actor prim, so a frame's transforms
+    // (and rare color changes) are each a single stage write instead of one per actor.
+    std::vector<ActorInstance> actors;
+    ovstage_query_handle_t actorQuery = OVSTAGE_INVALID_QUERY_HANDLE;
+    ovx_primpath_list_t actorPaths = OVX_INVALID_PRIMPATH_LIST;
+    std::vector<double> actorTransforms;
+    std::vector<float> actorColors;
+    void releaseActorQuery()
+    {
+        if (actorQuery != OVSTAGE_INVALID_QUERY_HANDLE)
+            stageWait(stage, ovstage_release_query(stage, actorQuery));
+        actorQuery = OVSTAGE_INVALID_QUERY_HANDLE;
+        if (actorPaths != OVX_INVALID_PRIMPATH_LIST)
+            path_dictionary_release_path_list_reference(ovstage_get_path_dictionary(stage), actorPaths);
+        actorPaths = OVX_INVALID_PRIMPATH_LIST;
+    }
+    void bindActorQuery(const std::vector<ActorInstance> &instances)
+    {
+        std::vector<std::string> names;
+        std::vector<ovx_string_t> strings;
+        for (const auto &a : instances) names.push_back(viewerRoot + "/Actor_" + std::to_string(a.id));
+        for (const auto &name : names) strings.push_back(lit(name.c_str()));
+        auto *dictionary = ovstage_get_path_dictionary(stage);
+        const auto created = path_dictionary_create_path_list_from_strings(dictionary, strings.data(), strings.size(), &actorPaths);
+        if (created.status != OVX_API_SUCCESS)
+        {
+            path_dictionary_release_error(dictionary, created.error);
+            actorPaths = OVX_INVALID_PRIMPATH_LIST;
+            throw std::runtime_error("Could not create the actor path list.");
+        }
+        stageCheck(ovstage_query_from_path_list(stage, actorPaths, &actorQuery), "Query actors");
+    }
+    // Write one value per actor (row i belongs to actor i) with a single stage operation.
+    void writeActors(const char *name, void *data, uint8_t bits, uint16_t lanes, std::size_t count,
+                     ovstage_attribute_semantic_t semantic, bool arrays)
+    {
+        std::vector<int64_t> shapes(1, arrays ? 1 : int64_t(count));
+        std::vector<DLTensor> tensors(arrays ? count : 1);
+        for (std::size_t i = 0; i < tensors.size(); ++i)
+        {
+            auto &t = tensors[i];
+            t = {};
+            t.data = arrays ? static_cast<char *>(data) + i * lanes * (bits / 8) : data;
+            t.device = {kDLCPU, 0};
+            t.ndim = 1;
+            t.shape = shapes.data();
+            t.dtype = {kDLFloat, bits, lanes};
+        }
+        ovstage_write_data_t payload{};
+        payload.tensors = tensors.data();
+        payload.tensor_count = uint32_t(tensors.size());
+        payload.semantic = semantic;
+        payload.is_array = arrays;
+        ovx_string_or_token_t attribute{};
+        attribute.string = lit(name);
+        stageWait(stage, ovstage_write_attribute(stage, actorQuery, attribute, ordinal, payload, OVSTAGE_PRIM_MODE_UPSERT));
+    }
+    double actorMetersPerUnit = 1;
+    bool actorsDirty = false;
     bool areaMarkersVisible = true;
     bool areaVisibilityCached = false;
     std::map<std::string, std::string> areaVisibility;
@@ -711,7 +767,7 @@ void RtxView::setOverlay(const std::string &layer)
     Scene &scene = *impl->scene;
     scene.cacheAreaVisibility();
     scene.overlay.replace(scene.stage, ++scene.ordinal, layer);
-    scene.actorFeet.reset(); // population can restore the actor's authored transform
+    scene.actorsDirty = true; // population can restore actors' authored transforms
     // USD population can restore authored visibility when replacing the overlay.
     scene.writeAreaVisibility();
     scene.seal();
@@ -724,50 +780,83 @@ void RtxView::setOverlay(const std::string &layer)
 
 void RtxView::setActor(const ecm::Vec3 *feet, double radius, double height, double metersPerUnit)
 {
+    setActors(feet ? std::vector<ActorInstance>{{0, *feet, radius, height, false}} : std::vector<ActorInstance>{}, metersPerUnit);
+}
+
+void RtxView::setActors(const std::vector<ActorInstance> &actors, double metersPerUnit)
+{
     if (!loaded()) return;
-    if (feet && (!std::isfinite(feet->x) || !std::isfinite(feet->y) || !std::isfinite(feet->z) ||
-                 !std::isfinite(radius) || !std::isfinite(height) || !std::isfinite(metersPerUnit) ||
-                 radius <= 0 || height < 2 * radius || metersPerUnit <= 0))
-        throw std::invalid_argument("Actor display needs finite feet, positive units/radius, and height >= diameter.");
+    if (!std::isfinite(metersPerUnit) || metersPerUnit <= 0)
+        throw std::invalid_argument("Actor display needs finite positive scene units.");
+    std::set<uint64_t> ids;
+    for (const auto &a : actors)
+        if (!ids.insert(a.id).second || !std::isfinite(a.feet.x) || !std::isfinite(a.feet.y) || !std::isfinite(a.feet.z) ||
+            !std::isfinite(a.radius) || !std::isfinite(a.height) || a.radius <= 0 || a.height < 2 * a.radius)
+            throw std::invalid_argument("Actor display needs unique IDs, finite positions and valid capsule dimensions.");
     auto &scene = *impl->scene;
-    if (!feet && scene.actor == OVSTAGE_INVALID_QUERY_HANDLE) return;
-    const double r = radius / metersPerUnit, h = height / metersPerUnit;
-    const bool rebuild = !feet || scene.actor == OVSTAGE_INVALID_QUERY_HANDLE || r != scene.actorRadius || h != scene.actorHeight;
+    bool rebuild = actors.size() != scene.actors.size() || metersPerUnit != scene.actorMetersPerUnit;
+    for (std::size_t i = 0; i < actors.size() && !rebuild; ++i)
+        rebuild = actors[i].id != scene.actors[i].id || actors[i].radius != scene.actors[i].radius ||
+                  actors[i].height != scene.actors[i].height;
+    if (actors.empty() && scene.actors.empty()) return;
     if (rebuild)
     {
         scene.cacheAreaVisibility();
-        if (scene.actor != OVSTAGE_INVALID_QUERY_HANDLE)
-            stageWait(scene.stage, ovstage_release_query(scene.stage, scene.actor));
-        scene.actor = OVSTAGE_INVALID_QUERY_HANDLE;
-        scene.actorFeet.reset();
-        scene.actorLayer.replace(scene.stage, ++scene.ordinal,
-            feet ? viewer::actorLayer(scene.viewerRoot, r, h, scene.zUp) : "");
+        scene.releaseActorQuery();
+        scene.actors.clear();
+        std::vector<CapsuleShape> shapes;
+        for (const auto &a : actors) shapes.push_back({a.id, a.radius / metersPerUnit, a.height / metersPerUnit});
+        scene.actorLayer.replace(scene.stage, ++scene.ordinal, actorsLayer(scene.viewerRoot, shapes, scene.zUp));
         scene.writeAreaVisibility();
         scene.seal();
-        if (feet)
-        {
-            scene.actor = scene.query((scene.viewerRoot + "/Actor").c_str());
-            scene.actorRadius = r;
-            scene.actorHeight = h;
-        }
+        if (!actors.empty()) scene.bindActorQuery(actors);
+        scene.actors = actors;
+        scene.actorMetersPerUnit = metersPerUnit;
+        scene.actorsDirty = true;
         impl->lastCamera = {};
         impl->lastLens = {};
     }
-    if (feet && (!scene.actorFeet || feet->x != scene.actorFeet->x || feet->y != scene.actorFeet->y || feet->z != scene.actorFeet->z))
+    bool moved = scene.actorsDirty, colored = scene.actorsDirty;
+    for (std::size_t i = 0; i < actors.size() && !(moved && colored); ++i)
     {
-        const std::array<double, 16> transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, feet->x, feet->y, feet->z, 1};
+        const auto &a = actors[i], &last = scene.actors[i];
+        moved = moved || a.feet.x != last.feet.x || a.feet.y != last.feet.y || a.feet.z != last.feet.z;
+        colored = colored || a.arrived != last.arrived;
+    }
+    if (!actors.empty() && (moved || colored))
+    {
         ++scene.ordinal;
-        scene.write(scene.actor, "omni:xform", const_cast<double *>(transform.data()), kDLFloat, 64, 16, OVSTAGE_SEMANTIC_MATRIX);
+        const std::size_t count = actors.size();
+        if (moved)
+        {
+            scene.actorTransforms.resize(count * 16);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto &f = actors[i].feet;
+                const double m[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, f.x,f.y,f.z,1};
+                std::copy(m, m + 16, scene.actorTransforms.begin() + i * 16);
+            }
+            scene.writeActors("omni:xform", scene.actorTransforms.data(), 64, 16, count, OVSTAGE_SEMANTIC_MATRIX, false);
+        }
+        if (colored)
+        {
+            scene.actorColors.resize(count * 3);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const float c[3] = {0.15f, actors[i].arrived ? 0.85f : 0.55f, actors[i].arrived ? 0.25f : 1.0f};
+                std::copy(c, c + 3, scene.actorColors.begin() + i * 3);
+            }
+            scene.writeActors("primvars:displayColor", scene.actorColors.data(), 32, 3, count, OVSTAGE_SEMANTIC_NONE, true);
+        }
         scene.seal();
+        scene.actors = actors;
         stage::hierarchy(scene.stage, scene.ordinal);
-        scene.actorFeet = *feet;
     }
     else if (rebuild)
         stage::hierarchy(scene.stage, scene.ordinal);
-    if (rebuild)
-        rtxWait(impl->renderer, ovrtx_update_from_stage(impl->renderer, scene.ordinal));
+    if (rebuild) rtxWait(impl->renderer, ovrtx_update_from_stage(impl->renderer, scene.ordinal));
+    scene.actorsDirty = false;
 }
-
 void RtxView::setAreaMarkersVisible(bool visible)
 {
     if (!loaded())

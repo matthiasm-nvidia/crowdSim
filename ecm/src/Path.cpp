@@ -1,5 +1,6 @@
 #include "PreparedData.h"
 #include "LayerNavigation.h"
+#include "MotionClearance.h"
 #include "ecm/Ecm.h"
 #include <algorithm>
 #include <array>
@@ -119,7 +120,6 @@ struct PathIndex
         int left = -1, right = -1;
     };
     std::vector<Boundary> boundary;
-    std::vector<std::vector<Point>> loops;
     std::vector<std::size_t> order;
     std::vector<Node> nodes;
 
@@ -128,7 +128,7 @@ struct PathIndex
         const double units = map.settings.metersPerUnit;
         for (const auto &loop : map.boundary)
         {
-            auto &points = loops.emplace_back();
+            std::vector<Point> points;
             for (const auto p : loop)
                 points.push_back({p.x * units, (map.settings.up == UpAxis::Z ? p.y : p.z) * units});
             for (std::size_t i = 0; i < points.size(); ++i)
@@ -179,7 +179,6 @@ struct PathQuery
     double units;
     std::shared_ptr<const PathIndex> index;
     const std::vector<Boundary> &boundary;
-    const std::vector<std::vector<Point>> &loops;
     const std::vector<std::size_t> &order;
     const std::vector<Node> &nodes;
 
@@ -188,7 +187,7 @@ struct PathQuery
     }
     PathQuery(const Map &source, std::shared_ptr<const PathIndex> shared)
         : map(source), units(map.settings.metersPerUnit), index(std::move(shared)), boundary(index->boundary),
-          loops(index->loops), order(index->order), nodes(index->nodes)
+          order(index->order), nodes(index->nodes)
     {
     }
     Point plane(Vec3 p) const
@@ -212,19 +211,27 @@ struct PathQuery
         }
         return map.settings.up == UpAxis::Z ? Vec3{p.x / units, p.y / units, h} : Vec3{p.x / units, h, p.y / units};
     }
+    bool insideNode(int id, Point p) const
+    {
+        const auto &node = nodes[id];
+        // Only segments intersecting the horizontal ray to the right can change parity.
+        if (p.y < node.box.lo.y || p.y >= node.box.hi.y || p.x >= node.box.hi.x)
+            return false;
+        if (node.left >= 0)
+            return insideNode(node.left, p) != insideNode(node.right, p);
+        bool free = false;
+        for (auto i = node.begin; i < node.end; ++i)
+        {
+            const auto &segment = boundary[order[i]];
+            const auto a = segment.a, b = segment.b;
+            if ((a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y))
+                free = !free;
+        }
+        return free;
+    }
     bool inside(Point p) const
     {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y))
-            return false;
-        bool free = false;
-        for (const auto &loop : loops)
-            for (std::size_t i = 0, j = loop.size() - 1; i < loop.size(); j = i++)
-            {
-                const auto a = loop[j], b = loop[i];
-                if ((a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y))
-                    free = !free;
-            }
-        return free;
+        return std::isfinite(p.x) && std::isfinite(p.y) && !nodes.empty() && insideNode(0, p);
     }
     bool clearNode(int id, const Box &box, Point a, Point b, double radius) const
     {
@@ -1260,6 +1267,19 @@ std::shared_ptr<const LayerNavigation> MultiLayerQuery::prepare(const Map &map)
     }
     MultiLayerQuery(map, *navigation).graph(map.settings.actorRadius);
     return navigation;
+}
+std::shared_ptr<const PathIndex> motionIndex(const Map &map)
+{
+    return std::make_shared<const PathIndex>(map);
+}
+bool motionClear(const std::shared_ptr<const PathIndex> &index, const BuildSettings &settings,
+                 Vec3 from, Vec3 to, double radius)
+{
+    Map chart;
+    chart.settings = settings;
+    const PathQuery query(chart, index);
+    return query.validPoint(from, radius) && query.validPoint(to, radius) &&
+           query.clear(query.plane(from), query.plane(to), radius);
 }
 } // namespace detail
 

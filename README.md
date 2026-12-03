@@ -402,25 +402,88 @@ slopes and holes, rather than a flat plane. It ignores area-marker meshes and de
 a forbidden location can still be marked, in which case the path query reports
 no route. Create the ECM first to prepare the terrain for picking.
 
-### Single actor simulation
+### Crowd simulation
 
-After creating an ECM and finding a valid **Path A to B**, expand **Actor
-simulation** and select **Spawn / restart actor**, then **Play**. The actor is a
-blue capsule whose radius and total height use the navigation settings. Walking
-speed and acceleration take effect on the next spawn. **Pause**, **Single step**,
-**Reset** (paused at the start), and **Remove actor** support inspection. Changing
-the route, radius, permissions, preparation, or scene removes the current actor;
-spawn again after the new route is ready.
+After creating an ECM, expand **Actor simulation**, enter an **Actor count** from
+1 to 1000, and select **Spawn actors**. This replaces the previous batch and starts
+it automatically. The panel contains only the count and spawn button. The preview
+path is independent of random spawning.
 
-`crowdSim_viewer.exe scenes/stairs.usdc --actor` creates navigation and spawns a
-paused capsule on the initial route automatically; select **Play** to move it.
+Starts and goals are sampled randomly from permitted physical floor cells, including
+stacked floors, and checked for radius clearance. Starts cannot overlap other actors.
+Actors use the current navigation radius, height and permission map, with the default
+walking speed of 1.4 m/s and acceleration of 2 m/s². If bounded placement cannot fit
+the full count, the smaller safe batch is spawned and a message reports its size.
+Random goals additionally require obstacle clearance of `max(1.25 m, 3 * radius +
+0.2 m)`, leaving room to pass a stopped actor. This keeps goals out of narrow
+corridors and the warehouse's 2 m-wide stairs. Spawn positions and routes can still
+use those passages. If no sufficiently open goal is found, spawning reports an
+error instead of falling back to a narrow stopping point. Explicit destinations
+assigned through the library API retain the normal actor-radius requirement.
+Random goals are also spaced by the two actor radii, both arrival tolerances and
+a 10 cm margin, so completing one route does not occupy another actor's goal.
+Unreachable random goals are resampled through the normal path queue and wait for
+the same staggered retry cooldown as other failed routes; they do not
+trigger a batch of synchronous path queries. Actors turn green within 10 cm
+of their goals (3D feet distance on a connected floor). An arrived actor can step
+aside for traffic, turning blue while outside that tolerance, then return to its
+original goal when the way is clear.
+Spawn again to replace the group with new random positions and goals.
 
-The portable `crowdsim::simulation` target in `simulation/` owns movement and
-fixed 60 Hz ticks, independently of USD, rendering, and the wall clock. It follows
-the horizontal geometry of an already radius-checked `ecm::Path`, accelerates to
-the preferred speed, brakes near the goal, consumes multiple route segments per
-tick when needed, and stops on arrival. Frame catch-up is capped at 0.25 seconds
-to avoid long stalls causing unbounded simulation work. Spawn and reset pause.
+Changing preview endpoints, radius, or permissions leaves existing actors running
+on their own profiles. Rebuilding physical preparation, clearing navigation, or
+loading another scene clears actors. `crowdSim_viewer.exe scenes/stairs.usdc --actor`
+creates navigation and starts one random actor automatically; `--crowd` starts 100.
+`--actors N` starts an explicit batch of 1..1000 actors.
+
+The portable `crowdsim::simulation` target owns fixed 60 Hz ticks independently
+of USD, rendering and the wall clock. `crowdsim::Crowd` shares immutable maps and
+grounding indices between actors with the same profile, while each actor owns its
+route, destination and progress. Maps must originate from the same PreparedScene;
+permission variants are supported. Initial routes and replans use a queue limited
+to two queries per tick, served in rotation so retrying actors cannot starve new
+requests. Radius preparations are warmed when adding a new size.
+The earlier single-route `crowdsim::Simulation` remains available separately.
+`Crowd::addRandom` accepts a seed for repeatable scenarios and returns the number
+placed. The floor query lazily caches permitted surface IDs for uniform proposals,
+so small permission regions are not lost in sampling of the whole physical scene.
+
+A three-dimensional spatial hash finds nearby actors. Physical surface connectivity
+and vertical body overlap distinguish stacked floors while preserving interactions
+on stairs and across chart seams. Local avoidance samples acceleration-limited
+velocities and predicts nearby collisions over 1.5 seconds. Oncoming actors favor
+passing on their own right, with the correct handedness for both Y-up and Z-up
+scenes. Following and stationary obstacles can be passed on the available side.
+Candidate velocities are scored before grounding; only candidates that can improve
+the best valid choice need a floor/clearance query. The scoring and chosen velocity
+are unchanged by this ordering.
+Lower IDs take 10% of pairwise avoidance responsibility and higher IDs take 90%.
+Actors that have reached their goals take 90% when interacting with unfinished
+actors, regardless of ID. Other stationary obstacles leave avoidance to the mover.
+
+Small positional corrections also separate actors inside an 8 cm personal-space
+margin, using the same 10/90 ID split. Total correction is capped at 4 cm per actor
+per tick over at most three sweeps. If one actor has no room against a wall or
+permission boundary, the other can take the correction. Two arrived actors do not
+push each other just to restore the personal-space margin.
+Both steering and positional corrections check physical floor connections,
+permissions and radius clearance against indexed ECM contours. A final simultaneous
+swept-disc check prevents crossing or overlapping between ticks; if necessary it
+stops proposals. ID priority never overrides collision clearance. Positional pushes
+and emergency stops take precedence over locomotion acceleration limits.
+
+Actors that stop making route progress report **Waiting** and request another route
+after sustained blockage, with staggered cooldowns. **No route** actors retry on a
+cooldown or can receive a new destination. Removing a blocker allows waiting actors
+to resume. Replanning uses static navigation; it does not turn other actors into
+ECM obstacles or guarantee resolution of every dense or single-width deadlock.
+An arrived actor facing approaching traffic tries a short sidestep, choosing a
+reachable spot clear of the passer's route and goal. It waits briefly after traffic
+clears before returning to its unchanged destination. Positional pushes can also
+move it aside, with the same floor, permission and body-clearance checks. This is
+local yielding; a crowded or narrow area may offer no safe place to step aside.
+Frame catch-up is capped at 0.25 seconds. Render positions interpolate fixed ticks;
+pausing and resuming synchronize interpolation to prevent backward jumps.
 
 `ecm::GroundQuery` retains the prepared physical floor topology and the map's
 forbidden surfaces. Initial placement selects the nearest physical height before
@@ -428,18 +491,25 @@ checking permission. Movement traces every crossed grid column through physical
 neighbor connections, including across chart seams; it never reselects a floor
 by proximity each frame. Target elevation is ignored during movement. A capsule's
 feet therefore follow the retained stair tread heights even when its ECM route
-contains a straight incline. Invalid or ambiguous connections stop the actor and
-report **Blocked**, rather than falling back to another floor. Grounding uses the
+contains a straight incline. Invalid or ambiguous connections reject movement
+rather than falling back to another floor. Grounding uses the
 prepared grid resolution (which can grow with the cell budget), not exact mesh
 contact, and step changes in height are immediate.
+The four cardinal transitions from each surface are resolved once when constructing
+the query, preserving nearest-height selection and ambiguity rejection. Physical
+interaction traces reuse these transitions; restricted movement uses a separate
+permission-filtered table when necessary. Each table costs 16 bytes per physical
+surface, shared by actors using the same navigation profile.
 
-This milestone supplies kinematic route following, not a physics character
-controller: no capsule sweeps against triangles, gravity, actor avoidance, foot
-animation, or dynamic obstacles. GroundQuery itself checks center movement and
-permissions, not radius clearance; callers must follow a route planned for the
-same map and actor radius. Rendered actor geometry lives under the viewer's
-excluded root and is created once per spawn/size change, with transform updates
-during movement. The debug ECM overlay is not rebuilt for actor animation.
+This is kinematic crowd movement: there are no triangle/capsule physics sweeps,
+gravity, foot animation, or moving scene obstacles. `GroundQuery::move` optionally
+checks a horizontal radius against cached chart boundary indices; the default zero
+radius retains the earlier center-only behavior. `sameFloor` tests local physical
+connectivity while ignoring permissions, so actors with different permission maps
+can still avoid each other. Rendered capsules live under the viewer's excluded root.
+Membership/size changes replace one actor layer; moving transforms and arrival
+colors are batched into one stage ordinal and hierarchy update per frame. The debug
+ECM overlay is not rebuilt for actor animation.
 
 ### Profiling
 
@@ -451,7 +521,223 @@ build\Release\ecm_profile.exe scenes\stairs.usdc 1 --multifloor-check
 build\Release\ecm_profile.exe scenes\stairs.usdc 1 --path-profile 5.057426 -3.114924 .039915 5.057426 -3.114924 3.614216 --path-batch 100
 build\Release\ecm_profile.exe scenes\twoFloorWarehouse.usda 1 --multifloor-check
 build\Release\ecm_profile.exe scenes\twoFloorWarehouse.usda 1 --path-profile 10 16.3 0 10 17.6 4 --path-batch 100
+build\Release\crowd_profile.exe scenes\twoFloorWarehouse.usda 42 180
+build\Release\crowd_profile.exe scenes\warehouseNoRoof.usd 42 30 --actors 200
+build\Release\crowdSim_viewer.exe scenes\warehouseNoRoof.usd --crowd --profile-frames 300
+build\Release\crowdSim_viewer.exe scenes\warehouseNoRoof.usd --actors 200 --profile-frames 300
 ```
+
+The viewer's `--profile-frames N` prints average simulation, actor-stage update,
+RTX and presentation times, then exits after N measured frames following 30 warmup
+frames. With actors it uses seed 42 for repeatable starts and goals, and also prints
+simulation phases: route planning, neighbor lookup, steering and grounding,
+positional separation, swept collision safety, and state updates. Timings include
+all fixed simulation ticks executed within each rendered frame. Detailed simulation
+clocks are disabled outside profiling mode. Total frame time uses elapsed wall time
+across the measurement window, including event processing and title updates between
+presented frames. Scene loading, navigation preparation,
+spawning and initial actor-stage setup are reported separately. Run without `--crowd` to
+measure rendering alone, or add `--ecm` to include the navigation overlay.
+
+In the no-roof warehouse with 100 actors (Release, seed 42, 1600×1000 window),
+indexing point-containment rays raised the last ten frames of a 60-frame run from
+1.35 to 36.5 FPS on the development machine in the original render-loop timing
+(which excluded some window/event overhead). Simulation time fell from about
+719 to 8 ms per frame. These figures exclude the initial actor-stage setup by
+comparing the final ten-frame windows. Containment uses the existing boundary BVH
+and the same crossing rule, including holes and nested regions; it no longer scans
+every boundary segment for each candidate velocity. Rendering settings and crowd
+behavior were unchanged. Frame rates depend on hardware and camera position.
+
+`crowd_profile scene.usd [seed=42] [seconds=180] [--actors N]` runs 100 randomly placed actors
+without RTX. It prints arrivals, actors stalled over a 30-second position window,
+unfinished actors near the warehouse stairs, route-query counts, simulation CPU
+time and minimum swept body gap. It checks every actor's full movement against
+static clearance and floor connectivity, and checks simultaneous swept actor pairs
+for overlap on every tick. A scenario hash identifies the initial positions, goals
+and actor settings, allowing comparisons to verify identical assignments. Timing
+includes these validation checks and excludes scene setup; it is not viewer frame
+time. The profiler uses the production algorithm without experimental mode switches.
+Add `--details` after the duration to print unfinished actors' positions, goals,
+nearest actor distances and direct-goal visibility to stderr.
+
+#### No-roof warehouse frame profile before the later scaling fixes (2026-12-03)
+
+Release, `scenes/warehouseNoRoof.usd`, 100 actors, seed 42, default camera and ECM
+overlay. Window 1600×1000, RTX image 1360×1000, VSync enabled. Hardware: Intel
+Core i7-13700KF and NVIDIA RTX PRO 6000 Blackwell Workstation Edition. The run
+measured 300 frames after 30 warmup frames: 9.58 seconds, 575 fixed simulation
+ticks and two route queries. All 100 actors remained present; six were at their
+goals at the end of the window. Normal moving and yielding actors were included.
+
+All costs below are wall-clock milliseconds per rendered frame, including every
+simulation tick performed for that frame. Small differences are rounding.
+
+| Step | ms/frame | Share |
+| --- | ---: | ---: |
+| Route planning and tick preparation | 0.025 | 0.1% |
+| Neighbor grid, pair generation and floor connectivity | 1.652 | 5.2% |
+| Avoidance, yielding, route following and grounding/clearance | 7.934 | 24.8% |
+| Positional separation | 0.007 | <0.1% |
+| Simultaneous swept collision safety | 0.002 | <0.1% |
+| Actor state and route-progress updates | 0.009 | <0.1% |
+| Actor interpolation and stage transform/color updates | 7.39 | 23.1% |
+| RTX rendering, stage synchronization and image readback | 11.37 | 35.6% |
+| Image upload, ImGui draw and buffer swap | 0.72 | 2.3% |
+| UI, window events/title updates and remaining overhead | 2.82 | 8.8% |
+| **Complete frame** | **31.93** | **100%** |
+
+That is **31.32 FPS** across the full measurement window. Simulation accounts for
+9.64 ms/frame in total; its detailed clocks are subsets of that total. RTX,
+avoidance/grounding and actor-stage updates together account for about 84% of the
+frame. The RTX row includes API waits and CPU image readback; it is not a pure GPU
+kernel measurement. No per-query timers were added inside the avoidance loop.
+
+Separately measured startup costs from the same run:
+
+| Startup step | Time |
+| --- | ---: |
+| Runtime initialization, USD loading, viewer setup and first RTX image | 8.141 s |
+| Extracting 30,964,788 scene triangles | 2.527 s |
+| Physical navigation preparation (voxelization, floors, etc.) | 6.010 s |
+| ECM variant mask/outline/Voronoi/graph phases, summed | 0.531 s |
+| Sampling and spawning 100 actors, including shared navigation setup | 0.015 s |
+| Initial actor-stage geometry, queries and transforms | 3.225 s |
+| Route planning during warmup: 107 queries including retries | 0.453 s |
+
+These startup rows are selected measured costs, not an end-to-end startup total.
+Most initial paths are computed during warmup, which explains their small cost
+in the steady-frame table. Reproduce with the `--profile-frames 300` command above;
+timings vary with hardware, camera, active traffic and system load. Raw output from
+this measurement is in `out/warehouse-profile-wall.log` (an ignored local artifact).
+
+#### Scaling the no-roof warehouse to 200 actors before fixes (2026-12-03)
+
+Same machine, scene, camera, seed and 300-frame measurement procedure as above.
+Both runs retain all spawned actors. The 100-actor window covers 9.58 seconds
+(six arrived at its end); the slower 200-actor window covers 41.33 seconds
+(83 arrived at its end), so these are observed traffic windows rather than
+identical snapshots of traffic.
+
+| Measurement | 100 actors | 200 actors |
+| --- | ---: | ---: |
+| Complete frame | 31.93 ms | 137.77 ms |
+| Frame rate | 31.32 FPS | 7.26 FPS |
+| Simulation ticks per rendered frame | 1.92 | 8.29 |
+| Simulation cost per tick | 5.03 ms | 12.54 ms |
+| Neighbor lookup/connectivity per tick | 0.862 ms | 3.101 ms |
+| All simulation work per rendered frame | 9.64 ms | 103.89 ms |
+| Actor-stage updates per rendered frame | 7.39 ms | 18.18 ms |
+| RTX and image readback per rendered frame | 11.37 ms | 12.06 ms |
+| Path queries during the measured window | 2 | 4972 |
+
+Doubling actor density increases neighbor work per tick by about 3.6 times here.
+The other amplifier is fixed-step catch-up: `Crowd::advance` tries to maintain
+60 simulation ticks per second, so slower frames require more ticks before the
+next render. A roughly 2.5-times more expensive tick combines with 4.3-times more
+ticks per frame to produce about 10.8-times more simulation work per frame. The
+200-actor run spends roughly 75% of wall time in simulation, leaving less time for
+rendering. The 0.25-second catch-up clamp is not reached by the average frame.
+
+The 200-actor run also continuously filled the two-paths-per-tick planning budget.
+Failed random-goal routes could immediately resample and requeue a goal in `plan`,
+so that retry path bypassed the normal blocked-actor cooldown. A separate
+60-frame audit counted 1,412 failed path queries out of 1,424 attempts (99.2%).
+This confirms avoidable failed-route retry churn, not just additional ordinary
+route planning. Path failures are counted separately by the optional profiler.
+No avoidance, collision or simulation scheduling behavior was changed for that
+measurement.
+
+#### After the retry, connectivity and clearance-query fixes (2026-12-03)
+
+The same 200-actor, seed-42, 300-frame profiling command now measures:
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Complete frame | 137.77 ms | 44.17 ms |
+| Frame rate | 7.26 FPS | 22.64 FPS |
+| Simulation per rendered frame | 103.89 ms | 7.45 ms |
+| Simulation cost per tick | 12.54 ms | 2.81 ms |
+| Neighbor lookup/connectivity per tick | 3.101 ms | 1.014 ms |
+| Steering/grounding per tick | 7.560 ms | 1.666 ms |
+| Path queries per second of wall time | 120.3 | 2.7 |
+
+The fixes preserve the 60 Hz simulation and full swept collision safety:
+
+- Failed random-goal routes respect their staggered retry cooldown even after
+  selecting a replacement goal.
+- Floor queries cache cardinal transitions once, preserving physical connectivity,
+  closest-height selection, permission variants and ambiguity rejection.
+- Avoidance scores candidates before grounding them. A candidate that cannot beat
+  the best valid choice needs no clearance query; the velocity selection is identical.
+
+The new measurement window contains 795 ticks over 13.25 seconds, with 36 path
+queries (23 failed and cooled down) and 12 arrived actors. Actor-stage updates now
+cost 21.37 ms/frame, RTX plus readback 11.72 ms, presentation 0.71 ms, and remaining
+UI/window/loop overhead about 2.92 ms. The old slower window included more late
+traffic, with 83 actors arrived; the rows are measurements of the same benchmark
+procedure, not identical traffic snapshots. Raw new output is in
+`out/warehouse-200-final-fixed.log`.
+
+Both Debug and Release pass all nine test suites, including disconnected-goal
+cooldown, clearance-query budget, forbidden-area and stacked-floor regressions.
+The independent profiler also passed every full-movement and swept-pair safety
+check for 200 no-roof warehouse actors over 30 simulated seconds (minimum swept
+body gap 6.36 cm), and for the three 100-actor two-floor warehouse seeds over up
+to 180 seconds. Their final arrivals were 100, 100 and 93, with no unfinished
+actors on the stairs.
+
+#### After batching actor stage writes (2026-12-03)
+
+`RtxView::setActors` now addresses all actor prims through one ordered path-list
+query. A frame writes every transform in a single `omni:xform` operation (and colors
+in one operation, only when an actor's arrival state changes) instead of one write
+per actor. The same 200-actor, seed-42, 300-frame run on `warehouseNoRoof.usd`
+measures:
+
+| Measurement | Per-actor writes | Batched |
+| --- | ---: | ---: |
+| Complete frame | 44.17 ms | 16.05 ms |
+| Frame rate | 22.64 FPS | 62.3 FPS |
+| Actor-stage updates per frame | 21.37 ms | 0.71 ms |
+| Initial actor-stage setup | ~3.2 s (100 actors) | 0.27 s (200 actors) |
+
+The frame is now bounded by RTX rendering and readback (11.55 ms) and VSync. Traffic
+windows differ between runs, as noted above.
+
+#### Reachable random goals (2026-12-03)
+
+`ecm::GroundQuery` now labels connected regions of permitted physical links, and
+`randomPoint(..., &origin)` samples only the origin's region (`connected()` tests two
+locations). `Crowd` uses it for every random goal, including replacements after a
+failed route, so random actors can no longer be sent to a goal on an unreachable
+island. `addRandom` skips starts that have no open reachable goal. Narrow passages
+that only radius clearance closes can still fail a query; those retry on the normal
+cooldown. In the 200-actor, 300-frame warehouse run, steady-state path queries fell
+from 10 (6 failed) to 1 (1 failed) and planning from 0.08 to 0.009 ms/frame. Spawning
+200 actors grew from 88 to 221 ms because the regions are computed at construction.
+`crowd_profile` (200 actors, 30 s) still reports a minimum swept body gap of 7.8 cm
+and no goal conflicts.
+
+#### Warehouse traffic comparison (2026-12-03)
+
+Release, 100 actors, radius 0.3 m, height 1.8 m, speed 1.4 m/s, acceleration 2 m/s²,
+5 cm cells, 180 simulated seconds. The original velocity-only controller and the
+current controller used identical starts and separated goals in each seed, verified
+by matching scenario hashes. Both used the same open-goal policy. Every tick checked
+wall clearance, connected-floor movement and swept body separation.
+
+| Seed | Original arrivals | Current arrivals | Original unfinished at stairs | Current unfinished at stairs |
+| --- | ---: | ---: | ---: | ---: |
+| 42 | 55 | 100 | 11 | 0 |
+| 123 | 43 | 100 | 25 | 0 |
+| 2026 | 34 | 93 | 22 | 0 |
+
+All six runs passed the safety checks. A few non-stair stalls remain; these runs
+demonstrate improved traffic, not universal deadlock freedom. The production code
+keeps one approach: actor-relative right-hand preference, bounded weighted positional
+separation, yielding by arrived actors, and a fully validated direct-goal connector after local detours. Fixed
+lane-offset experiments and runtime experiment switches were removed.
 
 The CPU-only profiler separates scene loading/extraction, voxelization, floor
 analysis, boundary extraction, Voronoi construction, medial-axis extraction and

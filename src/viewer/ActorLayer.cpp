@@ -4,13 +4,13 @@
 
 namespace viewer
 {
-std::string actorLayer(const std::string &root, double radius, double height, bool zUp)
+static std::string capsuleMesh(const std::string &name, double radius, double height, bool zUp)
 {
     constexpr int sides = 24, hemiRings = 6, rings = 2 * (hemiRings + 1);
     constexpr double pi = 3.14159265358979323846;
     std::ostringstream os;
     os.precision(12);
-    os << "#usda 1.0\nover \"" << root.substr(1) << "\"\n{\n def Mesh \"Actor\"\n {\n"
+    os << " def Mesh \"" << name << "\"\n {\n"
        << "  uniform token subdivisionScheme = \"none\"\n"
        << "  color3f[] primvars:displayColor = [(0.15, 0.55, 1)]\n"
        << "  double3 xformOp:translate = (0, 0, 0)\n"
@@ -44,7 +44,19 @@ std::string actorLayer(const std::string &root, double radius, double height, bo
         }
     os << "]\n  float3[] extent = [(" << -radius << ", " << (zUp ? -radius : 0)
        << ", " << (zUp ? 0 : -radius) << "), (" << radius << ", " << (zUp ? radius : height)
-       << ", " << (zUp ? height : radius) << ")]\n }\n}\n";
+       << ", " << (zUp ? height : radius) << ")]\n }\n";
     return os.str();
+}
+std::string actorsLayer(const std::string &root, const std::vector<CapsuleShape> &shapes, bool zUp)
+{
+    if(shapes.empty())return {};
+    std::string layer="#usda 1.0\nover \""+root.substr(1)+"\"\n{\n";
+    for(const auto &shape:shapes)
+        layer+=capsuleMesh("Actor_"+std::to_string(shape.id),shape.radius,shape.height,zUp);
+    return layer+"}\n";
+}
+std::string actorLayer(const std::string &root, double radius, double height, bool zUp)
+{
+    return actorsLayer(root,{{0,radius,height}},zUp);
 }
 } // namespace viewer

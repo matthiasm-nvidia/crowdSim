@@ -113,6 +113,9 @@ void topologyAndPermissions()
     expect(query.move(lower, {8,5,3}, output) && std::abs(output.position.z) < 1e-6,
            "Target height cannot teleport an actor upstairs.");
     expect(!query.locate({5,5,3}, output), "Forbidden upper endpoint cannot fall through.");
+    ecm::GroundLocation farUpper;
+    expect(query.locate({8,5,3},farUpper)&&query.sameFloor(upper,farUpper),
+           "Cached physical transitions ignore permission boundaries for actor interactions.");
     expect(query.locate({5,5,0}, output), "Lower floor remains allowed beneath marker.");
     const auto before = output;
     expect(!query.move(upper, {8,5,3}, output), "Long movement cannot skip forbidden intermediate cells.");
