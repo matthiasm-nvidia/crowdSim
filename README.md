@@ -27,6 +27,7 @@ The build records absolute paths, so after moving or renaming the checkout delet
 
 - `ecm/` ECM and medial-axis library and its tests. Plain C++17 with no USD or SDK dependency; its Voronoi headers are vendored in `ecm/third_party/`.
 - `ecm_ovstage/` adapter between ovstage stages and `ecm`: scene triangles in, overlay layers out, plus small ovstage helpers. Uses ovstage only, never ovrtx.
+- `simulation/` portable fixed-step actor movement, linked against `ecm` only.
 - `src/viewer/` the RTX viewer (GLFW, ImGui, ovrtx)
 - `scenes/` example scenes; `warehouseNoRoof.usd` (221 MB) is stored with Git LFS
 - `resources/` fonts copied next to the executable
@@ -400,6 +401,45 @@ Picking uses all prepared physical surface heights, including overlapping floors
 slopes and holes, rather than a flat plane. It ignores area-marker meshes and debug overlays;
 a forbidden location can still be marked, in which case the path query reports
 no route. Create the ECM first to prepare the terrain for picking.
+
+### Single actor simulation
+
+After creating an ECM and finding a valid **Path A to B**, expand **Actor
+simulation** and select **Spawn / restart actor**, then **Play**. The actor is a
+blue capsule whose radius and total height use the navigation settings. Walking
+speed and acceleration take effect on the next spawn. **Pause**, **Single step**,
+**Reset** (paused at the start), and **Remove actor** support inspection. Changing
+the route, radius, permissions, preparation, or scene removes the current actor;
+spawn again after the new route is ready.
+
+`crowdSim_viewer.exe scenes/stairs.usdc --actor` creates navigation and spawns a
+paused capsule on the initial route automatically; select **Play** to move it.
+
+The portable `crowdsim::simulation` target in `simulation/` owns movement and
+fixed 60 Hz ticks, independently of USD, rendering, and the wall clock. It follows
+the horizontal geometry of an already radius-checked `ecm::Path`, accelerates to
+the preferred speed, brakes near the goal, consumes multiple route segments per
+tick when needed, and stops on arrival. Frame catch-up is capped at 0.25 seconds
+to avoid long stalls causing unbounded simulation work. Spawn and reset pause.
+
+`ecm::GroundQuery` retains the prepared physical floor topology and the map's
+forbidden surfaces. Initial placement selects the nearest physical height before
+checking permission. Movement traces every crossed grid column through physical
+neighbor connections, including across chart seams; it never reselects a floor
+by proximity each frame. Target elevation is ignored during movement. A capsule's
+feet therefore follow the retained stair tread heights even when its ECM route
+contains a straight incline. Invalid or ambiguous connections stop the actor and
+report **Blocked**, rather than falling back to another floor. Grounding uses the
+prepared grid resolution (which can grow with the cell budget), not exact mesh
+contact, and step changes in height are immediate.
+
+This milestone supplies kinematic route following, not a physics character
+controller: no capsule sweeps against triangles, gravity, actor avoidance, foot
+animation, or dynamic obstacles. GroundQuery itself checks center movement and
+permissions, not radius clearance; callers must follow a route planned for the
+same map and actor radius. Rendered actor geometry lives under the viewer's
+excluded root and is created once per spawn/size change, with transform updates
+during movement. The debug ECM overlay is not rebuilt for actor animation.
 
 ### Profiling
 

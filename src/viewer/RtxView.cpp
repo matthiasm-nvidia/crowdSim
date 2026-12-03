@@ -1,5 +1,6 @@
 #include "RtxView.h"
 #include "StageCamera.h"
+#include "ActorLayer.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -129,6 +130,10 @@ struct Scene
     std::optional<StageCamera> initialCamera;
     std::string path;
     stage::ReferencedLayer overlay;
+    stage::ReferencedLayer actorLayer;
+    ovstage_query_handle_t actor = OVSTAGE_INVALID_QUERY_HANDLE;
+    double actorRadius = 0, actorHeight = 0;
+    std::optional<ecm::Vec3> actorFeet;
     bool areaMarkersVisible = true;
     bool areaVisibilityCached = false;
     std::map<std::string, std::string> areaVisibility;
@@ -706,6 +711,7 @@ void RtxView::setOverlay(const std::string &layer)
     Scene &scene = *impl->scene;
     scene.cacheAreaVisibility();
     scene.overlay.replace(scene.stage, ++scene.ordinal, layer);
+    scene.actorFeet.reset(); // population can restore the actor's authored transform
     // USD population can restore authored visibility when replacing the overlay.
     scene.writeAreaVisibility();
     scene.seal();
@@ -714,6 +720,52 @@ void RtxView::setOverlay(const std::string &layer)
     // Applying USD changes restores the viewer camera's authored values; rewrite ours next frame.
     impl->lastCamera = {};
     impl->lastLens = {};
+}
+
+void RtxView::setActor(const ecm::Vec3 *feet, double radius, double height, double metersPerUnit)
+{
+    if (!loaded()) return;
+    if (feet && (!std::isfinite(feet->x) || !std::isfinite(feet->y) || !std::isfinite(feet->z) ||
+                 !std::isfinite(radius) || !std::isfinite(height) || !std::isfinite(metersPerUnit) ||
+                 radius <= 0 || height < 2 * radius || metersPerUnit <= 0))
+        throw std::invalid_argument("Actor display needs finite feet, positive units/radius, and height >= diameter.");
+    auto &scene = *impl->scene;
+    if (!feet && scene.actor == OVSTAGE_INVALID_QUERY_HANDLE) return;
+    const double r = radius / metersPerUnit, h = height / metersPerUnit;
+    const bool rebuild = !feet || scene.actor == OVSTAGE_INVALID_QUERY_HANDLE || r != scene.actorRadius || h != scene.actorHeight;
+    if (rebuild)
+    {
+        scene.cacheAreaVisibility();
+        if (scene.actor != OVSTAGE_INVALID_QUERY_HANDLE)
+            stageWait(scene.stage, ovstage_release_query(scene.stage, scene.actor));
+        scene.actor = OVSTAGE_INVALID_QUERY_HANDLE;
+        scene.actorFeet.reset();
+        scene.actorLayer.replace(scene.stage, ++scene.ordinal,
+            feet ? viewer::actorLayer(scene.viewerRoot, r, h, scene.zUp) : "");
+        scene.writeAreaVisibility();
+        scene.seal();
+        if (feet)
+        {
+            scene.actor = scene.query((scene.viewerRoot + "/Actor").c_str());
+            scene.actorRadius = r;
+            scene.actorHeight = h;
+        }
+        impl->lastCamera = {};
+        impl->lastLens = {};
+    }
+    if (feet && (!scene.actorFeet || feet->x != scene.actorFeet->x || feet->y != scene.actorFeet->y || feet->z != scene.actorFeet->z))
+    {
+        const std::array<double, 16> transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, feet->x, feet->y, feet->z, 1};
+        ++scene.ordinal;
+        scene.write(scene.actor, "omni:xform", const_cast<double *>(transform.data()), kDLFloat, 64, 16, OVSTAGE_SEMANTIC_MATRIX);
+        scene.seal();
+        stage::hierarchy(scene.stage, scene.ordinal);
+        scene.actorFeet = *feet;
+    }
+    else if (rebuild)
+        stage::hierarchy(scene.stage, scene.ordinal);
+    if (rebuild)
+        rtxWait(impl->renderer, ovrtx_update_from_stage(impl->renderer, scene.ordinal));
 }
 
 void RtxView::setAreaMarkersVisible(bool visible)

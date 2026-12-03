@@ -11,6 +11,7 @@
 #include <GL/gl.h>
 #include <GLFW/glfw3.h>
 #include <ecm_ovstage/EcmOverlay.h>
+#include <crowdsim/Simulation.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -310,7 +311,7 @@ void writeBmp(const fs::path &path, const std::vector<uint8_t> &rgba, int width,
 struct Options
 {
     std::string scene;
-    bool createEcm = false, topView = false;
+    bool createEcm = false, topView = false, actor = false;
     float lineWidth = 0; // meters; 0 keeps the default
     fs::path screenshot; // written after the scene (and ECM) are shown, then the viewer exits
 };
@@ -357,6 +358,7 @@ int run(const Options &options)
     ecm::BuildSettings ecmSettings;
     std::optional<ecm::Map> ecmMap;
     std::optional<ecm::Path> ecmPath;
+    double ecmPathRadius = 0; // actor radius the current route was planned with
     ecm::Vec3 pathStart{}, pathGoal{};
     double pathSpacing = 0.1;
     bool smoothPath = true;
@@ -368,6 +370,11 @@ int run(const Options &options)
     bool pickStartNext = true;
     std::unique_ptr<ecm::MapCache> ecmCache;
     ecm::MapCache::Future pendingEcm;
+    ecm::MapCache::Result navigationMap;
+    std::unique_ptr<crowdsim::Simulation> simulation;
+    double actorSpeed = 1.4, actorAcceleration = 2.0;
+    bool spawnActor = false;
+    bool autoSpawnActor = options.actor;
     std::vector<double> areaWeights;
     ecm_ovstage::EcmDisplay ecmDisplay;
     if (options.lineWidth > 0)
@@ -553,6 +560,40 @@ int run(const Options &options)
                     ImGui::TextWrapped(smoothPath ? "Green: smoothed path."
                         : "Green: A to A'. Yellow: medial axis. Red: B' to B.");
                 }
+                if (ImGui::CollapsingHeader("Actor simulation"))
+                {
+                    ImGui::TextWrapped("Capsule follows Path A to B and connected floor heights.");
+                    parameter("Walking speed (m/s)", actorSpeed, 0.1f, 2);
+                    parameter("Acceleration (m/s2)", actorAcceleration, 0.1f, 2);
+                    ImGui::TextDisabled("Speed and acceleration apply on spawn.");
+                    if (ecmPath && viewer::imgui_widgets::button_full_width("Spawn / restart actor"))
+                        spawnActor = true;
+                    if (!ecmPath)
+                        ImGui::TextWrapped("Find a valid path to spawn an actor.");
+                    if (simulation)
+                    {
+                        if (ImGui::Button(simulation->paused() ? "Play" : "Pause"))
+                            simulation->setPaused(!simulation->paused());
+                        ImGui::SameLine();
+                        if (ImGui::Button("Reset")) simulation->reset();
+                        if (simulation->paused())
+                        {
+                            ImGui::SameLine();
+                            if (ImGui::Button("Single step")) simulation->singleStep();
+                        }
+                        const auto &actor = simulation->actor();
+                        const auto p = actor.ground.position;
+                        const char *state = actor.status == crowdsim::ActorStatus::Walking ? "Walking" :
+                            actor.status == crowdsim::ActorStatus::Arrived ? "Arrived" : "Blocked";
+                        ImGui::Text("%s | %.2f m/s | %.2f m", state, actor.speed, actor.distance);
+                        ImGui::Text("Feet: %.3f, %.3f, %.3f", p.x, p.y, p.z);
+                        ImGui::Text("Physical surface: %u", actor.ground.surface);
+                        ImGui::TextDisabled("60 Hz simulation. Reset pauses at start.");
+                        if (actor.status == crowdsim::ActorStatus::Blocked)
+                            ImGui::TextWrapped("Movement stopped at an invalid floor connection.");
+                        if (ImGui::Button("Remove actor")) simulation.reset();
+                    }
+                }
                 if (viewer::imgui_widgets::button_full_width("Clear ECM"))
                     clearEcm = true;
             }
@@ -653,8 +694,20 @@ int run(const Options &options)
                 orbitCenter += move;
             }
         }
+        // A route/map change invalidates the actor before the next simulation tick.
+        if (computePath || createEcm || clearEcm || pendingEcm.valid() || !actions.pending.empty() || !ecmMap)
+            simulation.reset();
         if (rtx.loaded() && actions.pending.empty())
         {
+            if (simulation)
+            {
+                simulation->advance(io.DeltaTime);
+                const auto &settings = simulation->settings();
+                const auto feet = simulation->renderPosition();
+                rtx.setActor(&feet, settings.radius, settings.height, ecmMap->settings.metersPerUnit);
+            }
+            else
+                rtx.setActor(nullptr);
             // Present the image produced by the loading worker before asking
             // RTX for another frame, which can itself wait on deferred assets.
             if (presentLoadedFrame)
@@ -743,7 +796,8 @@ int run(const Options &options)
         {
             try
             {
-                ecmMap = *pendingEcm.get(); // keep display changes separate from immutable cached maps
+                navigationMap = pendingEcm.get();
+                ecmMap = *navigationMap; // keep display changes separate from immutable cached maps
                 ecmMap->settings.actorRadius = ecmSettings.actorRadius;
                 if (!pathEndpointsInitialized && !ecmMap->empty())
                 {
@@ -828,6 +882,12 @@ int run(const Options &options)
                     std::snprintf(info, sizeof(info), "%.2f m, %zu samples, %.2f ms", path.length, path.points.size(), queryMs);
                     pathInfo = info;
                     ecmPath = std::move(path);
+                    ecmPathRadius = settings.actorRadius;
+                    if (autoSpawnActor)
+                    {
+                        spawnActor = true;
+                        autoSpawnActor = false;
+                    }
                     std::printf("Path: %s\n", pathInfo.c_str());
                 }
                 else
@@ -838,6 +898,24 @@ int run(const Options &options)
                 pathInfo = e.what();
             }
             updateOverlay = true;
+        }
+        if (spawnActor)
+        {
+            spawnActor = false;
+            if (navigationMap && ecmPath && !clearEcm)
+                try
+                {
+                    crowdsim::ActorSettings settings;
+                    settings.radius = ecmPathRadius;
+                    settings.height = navigationMap->settings.actorHeight;
+                    settings.speed = actorSpeed;
+                    settings.acceleration = actorAcceleration;
+                    simulation = std::make_unique<crowdsim::Simulation>(navigationMap, *ecmPath, settings);
+                }
+                catch (const std::exception &e)
+                {
+                    error = e.what();
+                }
         }
         if ((clearEcm || updateOverlay) && rtx.loaded())
         {
@@ -850,6 +928,7 @@ int run(const Options &options)
                 pickStartNext = true;
                 pickInfo.clear();
                 ecmCache.reset();
+                navigationMap.reset();
                 areaWeights.clear();
             }
             clearEcm = updateOverlay = false;
@@ -899,6 +978,8 @@ int run(const Options &options)
                                     });
                 presentLoadedFrame = true;
                 // Discard pending results and prepared data belonging to the previous stage.
+                simulation.reset();
+                navigationMap.reset();
                 pendingEcm = {};
                 ecmCache.reset();
                 areaWeights.clear();
@@ -943,6 +1024,11 @@ int wmain(int argc, wchar_t **argv)
             const std::wstring arg = argv[i];
             if (arg == L"--ecm")
                 options.createEcm = true;
+            else if (arg == L"--actor")
+            {
+                options.actor = true;
+                options.createEcm = true;
+            }
             else if (arg == L"--top")
                 options.topView = true;
             else if (arg == L"--line-width" && i + 1 < argc)
@@ -951,8 +1037,9 @@ int wmain(int argc, wchar_t **argv)
                 options.screenshot = fs::absolute(argv[++i]);
             else if (arg == L"--help" || arg == L"-h")
             {
-                std::puts("Usage: crowdSim_viewer [scene.usd] [--ecm] [--top] [--screenshot image.bmp]\n"
+                std::puts("Usage: crowdSim_viewer [scene.usd] [--ecm] [--actor] [--top] [--screenshot image.bmp]\n"
                           "  --ecm         create the corridor map once the scene is loaded\n"
+                          "  --actor       create ECM and spawn a paused capsule on the initial route\n"
                           "  --top         look straight down at the scene\n"
                           "  --screenshot  save the rendered view after it settles, then exit");
                 return 0;

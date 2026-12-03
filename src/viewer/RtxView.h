@@ -50,6 +50,9 @@ class RtxView
     std::string overlayRoot() const;
     // Replaces the overlay layer (USDA text referenced onto the stage); empty removes it.
     void setOverlay(const std::string &layer);
+    // Persistent capsule mesh; only its transform changes during movement. Null removes it.
+    // Feet are in stage units, dimensions in meters.
+    void setActor(const ecm::Vec3 *feet, double radius = 0.3, double height = 1.8, double metersPerUnit = 1);
     // Runtime-only marker visibility. Showing restores each marker's authored visibility.
     // USD data and semantic area extraction are unaffected.
     void setAreaMarkersVisible(bool visible);

@@ -13,6 +13,7 @@
 namespace ecm
 {
 class PreparedScene;
+class GroundQuery;
 namespace detail
 {
 struct PreparedData;
@@ -139,6 +140,7 @@ struct Map
     friend struct detail::PathQuery;
     friend struct detail::MultiLayerQuery;
     friend void preparePathQueries(const Map &, double);
+    friend class GroundQuery;
 };
 
 struct Retraction

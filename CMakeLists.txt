@@ -17,6 +17,7 @@ include(CTest)
 # Explicit corridor map; independent of USD and the viewer.
 set(ECM_BUILD_TESTS ${BUILD_TESTING})
 add_subdirectory(ecm)
+add_subdirectory(simulation)
 
 if(NOT CROWDSIM_BUILD_VIEWER)
     return()
@@ -65,6 +66,7 @@ target_include_directories(viewer_ui PUBLIC third_party/imgui src/viewer)
 target_link_libraries(viewer_ui PUBLIC glfw OpenGL::GL)
 
 add_library(viewer_core STATIC
+    src/viewer/ActorLayer.cpp
     src/viewer/Camera.cpp
     src/viewer/StageCamera.cpp
     src/viewer/RtxView.cpp)
@@ -85,7 +87,7 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(crowdSim_viewer src/viewer/main.cpp src/viewer/FileDialog.cpp)
-target_link_libraries(crowdSim_viewer PRIVATE viewer_core viewer_ui)
+target_link_libraries(crowdSim_viewer PRIVATE viewer_core viewer_ui crowdsim::simulation)
 target_compile_options(crowdSim_viewer PRIVATE /W4 /utf-8)
 add_custom_command(TARGET crowdSim_viewer POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${PROJECT_SOURCE_DIR}/resources"

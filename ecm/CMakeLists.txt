@@ -14,6 +14,7 @@ option(ECM_BUILD_TESTS "Build the ECM unit tests" ${ECM_TOP_LEVEL})
 add_library(ecm STATIC
     src/Ecm.cpp
     src/MapCache.cpp
+    src/GroundQuery.cpp
     src/Path.cpp
     src/Heightfield.cpp
     src/Contours.cpp
