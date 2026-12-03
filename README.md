@@ -402,6 +402,31 @@ slopes and holes, rather than a flat plane. It ignores area-marker meshes and de
 a forbidden location can still be marked, in which case the path query reports
 no route. Create the ECM first to prepare the terrain for picking.
 
+### Movie recording
+
+Use **Record movie** in the Scene panel, choose an MP4 destination, and select
+**Stop recording** to finalize it. The status shows recorded duration and the saved
+filename. Recording captures the rendered viewport, including visible actors and
+ECM overlays, without the sidebar or audio. FFmpeg (`ffmpeg.exe`) must be on PATH;
+no FFmpeg SDK is needed to build the viewer.
+
+Movies use H.264 at 30 FPS. While recording, actor simulation advances by a fixed
+1/30 second per captured frame, preserving playback speed even when rendering or
+encoding takes longer. Normal interactive timing resumes after recording stops.
+Resizing the viewport, opening another scene, rebuilding/clearing the ECM, or closing
+the viewer finalizes the current recording. Encoding failures are reported.
+
+For an automatic recording (300 frames = 10 seconds of playback):
+
+```bat
+build\Release\crowdSim_viewer.exe scenes\warehouseNoRoof.usd --actors 200 --record out\crowd.mp4 --record-frames 300
+```
+
+The output directory must exist; command-line recording replaces an existing output
+file. `--record` waits for loading, requested navigation
+and actor spawning before starting; `--record-frames N` finalizes the movie and
+exits after N frames. Without a frame limit, recording continues until stopped.
+
 ### Crowd simulation
 
 After creating an ECM, expand **Actor simulation**, enter an **Actor count** from

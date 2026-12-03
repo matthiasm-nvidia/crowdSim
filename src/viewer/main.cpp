@@ -3,6 +3,7 @@
 #define GLFW_INCLUDE_NONE
 #include "Camera.h"
 #include "FileDialog.h"
+#include "MovieRecorder.h"
 #include "RtxView.h"
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
@@ -317,6 +318,8 @@ struct Options
     fs::path screenshot; // written after the scene (and ECM) are shown, then the viewer exits
     int profileFrames = 0;
     int actorCount = 0;
+    fs::path movie;
+    int movieFrames = 0;
 };
 
 int run(const Options &options)
@@ -392,6 +395,18 @@ int run(const Options &options)
     int profileReadyFrames = 0;
     double profileStarted = 0;
     double simulationMs = 0, actorsMs = 0, renderMs = 0, presentationMs = 0, frameMs = 0;
+    MovieRecorder recorder;
+    std::string recordingStatus;
+    bool discardLiveDelta = false, autoRecord = !options.movie.empty();
+    const auto stopRecording = [&] {
+        if (!recorder.active()) return;
+        const auto path = recorder.path();
+        const auto frames = recorder.frames();
+        recorder.stop();
+        recordingStatus = "Saved " + fs::u8path(path).filename().u8string();
+        discardLiveDelta = true;
+        std::printf("Movie saved: %s (%zu frames)\n", path.c_str(), frames);
+    };
     while (!glfwWindowShouldClose(window.handle))
     {
         const double frameStarted = options.profileFrames > 0 ? glfwGetTime() : 0;
@@ -408,6 +423,8 @@ int run(const Options &options)
         }
         ImGui_ImplGLFW_NewFrame();
         auto &io = ImGui::GetIO();
+        bool skipSimulationDelta = discardLiveDelta;
+        discardLiveDelta = false;
         const bool profileReady = options.profileFrames > 0 && rtx.loaded() && actions.pending.empty() &&
             !createEcm && !pendingEcm.valid() && !autoSpawnActor && (!options.actor || simulation);
         if (profileReady) ++profileReadyFrames;
@@ -423,6 +440,18 @@ int run(const Options &options)
         const float panel = std::max(240.0f, viewer::imgui_theme::ui(300));
         const int left = static_cast<int>(panel * fw / ww);
         const int rw = std::max(1, fw - left), rh = fh;
+        const auto startRecording = [&](const std::string &path) {
+            recorder.start(path, rw, rh, 30, false);
+            presentLoadedFrame = false;
+            recordingStatus.clear();
+            skipSimulationDelta = discardLiveDelta = true;
+        };
+        if (recorder.active() && (rw != recorder.width() || rh != recorder.height()))
+        {
+            try { stopRecording(); }
+            catch (const std::exception &e) { error = e.what(); }
+            skipSimulationDelta = discardLiveDelta = true;
+        }
         if (profile && profiledFrames == 0)
             std::printf("Profile configuration: window %dx%d, RTX image %dx%d, 30 warmup frames\n", ww, wh, rw, rh);
         const auto frameStage = [&] {
@@ -462,6 +491,25 @@ int run(const Options &options)
                 camera.speed = speed;
                 camera.orbitUp = rtx.zUp() ? viewer::Vec3{0, 0, 1} : viewer::Vec3{0, 1, 0};
             }
+
+            if (viewer::imgui_widgets::button_full_width(recorder.active() ? "Stop recording" : "Record movie"))
+            {
+                try
+                {
+                    if (recorder.active()) stopRecording();
+                    else
+                    {
+                        const auto path = selectMovieFile(window.handle);
+                        if (!path.empty()) startRecording(path);
+                    }
+                }
+                catch (const std::exception &e) { error = e.what(); }
+                skipSimulationDelta = discardLiveDelta = true;
+            }
+            if (recorder.active())
+                ImGui::Text("Recording: %.1f s (30 FPS)", double(recorder.frames()) / recorder.fps());
+            else if (!recordingStatus.empty())
+                ImGui::TextWrapped("%s", recordingStatus.c_str());
 
             ImGui::Separator();
             viewer::imgui_widgets::section_heading("Explicit corridor map");
@@ -694,16 +742,30 @@ int run(const Options &options)
         }
         // Actors own their permission profiles. Editing the preview route or building another
         // permission variant keeps them alive; replacing physical preparation invalidates them.
+        if (recorder.active() && (actions.open || !actions.pending.empty() || createEcm || clearEcm))
+        {
+            try { stopRecording(); }
+            catch (const std::exception &e) { error = e.what(); }
+            skipSimulationDelta = discardLiveDelta = true;
+        }
         if (createEcm || clearEcm || !actions.pending.empty())
         {
             simulation.reset();
         }
         if (rtx.loaded() && actions.pending.empty())
         {
+            if (autoRecord && !createEcm && !pendingEcm.valid() && !autoSpawnActor && !spawnActor &&
+                !presentLoadedFrame && (!options.actor || simulation))
+            {
+                autoRecord = false;
+                startRecording(options.movie.u8string());
+            }
             if (simulation)
             {
                 const double started = options.profileFrames > 0 ? glfwGetTime() : 0;
-                simulation->advance(io.DeltaTime);
+                const double elapsed = recorder.active() ? (recorder.frames() ? 1.0 / recorder.fps() : 0) :
+                    (skipSimulationDelta ? 0 : io.DeltaTime);
+                simulation->advance(elapsed);
                 const double advanced = options.profileFrames > 0 ? glfwGetTime() : 0;
                 std::vector<viewer::ActorInstance> instances;
                 for (const auto &actor : simulation->actors())
@@ -734,6 +796,26 @@ int run(const Options &options)
                 writeBmp(options.screenshot, rtx.pixels(), rtx.width(), rtx.height());
                 std::printf("Screenshot written: %s\n", options.screenshot.u8string().c_str());
                 glfwSetWindowShouldClose(window.handle, GLFW_TRUE);
+            }
+        }
+        if (recorder.active())
+        {
+            try
+            {
+                recorder.write(rtx.pixels().data(), rtx.pixels().size());
+                if (options.movieFrames > 0 && recorder.frames() >= std::size_t(options.movieFrames))
+                {
+                    stopRecording();
+                    glfwSetWindowShouldClose(window.handle, GLFW_TRUE);
+                }
+            }
+            catch (const std::exception &e)
+            {
+                error = e.what();
+                try { recorder.stop(); }
+                catch (const std::exception &stop) { error += std::string("\n") + stop.what(); }
+                skipSimulationDelta = discardLiveDelta = true;
+                if (!options.movie.empty()) throw std::runtime_error(error);
             }
         }
         const double presentationStarted = profile ? glfwGetTime() : 0;
@@ -1075,6 +1157,7 @@ int run(const Options &options)
             fpsFrames = 0;
         }
     }
+    stopRecording();
     return 0;
 }
 } // namespace
@@ -1112,6 +1195,13 @@ int wmain(int argc, wchar_t **argv)
                 options.lineWidth = std::stof(argv[++i]);
             else if (arg == L"--screenshot" && i + 1 < argc)
                 options.screenshot = fs::absolute(argv[++i]);
+            else if (arg == L"--record" && i + 1 < argc)
+                options.movie = fs::absolute(argv[++i]);
+            else if (arg == L"--record-frames" && i + 1 < argc)
+            {
+                options.movieFrames = std::stoi(argv[++i]);
+                if (options.movieFrames < 1) throw std::invalid_argument("Movie frame count must be positive.");
+            }
             else if (arg == L"--profile-frames" && i + 1 < argc)
             {
                 options.profileFrames = std::stoi(argv[++i]);
@@ -1126,6 +1216,8 @@ int wmain(int argc, wchar_t **argv)
                           "  --actors N    create ECM and start N actors (1..1000)\n"
                           "  --top         look straight down at the scene\n"
                           "  --profile-frames N  print frame timings and exit after N frames (actor seed 42)\n"
+                          "  --record FILE      record the rendered view to a 30 FPS MP4\n"
+                          "  --record-frames N  finish the movie after N frames, then exit\n"
                           "  --screenshot  save the rendered view after it settles, then exit");
                 return 0;
             }
@@ -1134,6 +1226,8 @@ int wmain(int argc, wchar_t **argv)
             else
                 throw std::runtime_error("Unknown argument. Run with --help.");
         }
+        if (options.movieFrames > 0 && options.movie.empty())
+            throw std::invalid_argument("--record-frames requires --record output.mp4.");
         return run(options);
     }
     catch (const std::exception &e)
