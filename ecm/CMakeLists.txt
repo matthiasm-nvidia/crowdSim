@@ -14,6 +14,7 @@ option(ECM_BUILD_TESTS "Build the ECM unit tests" ${ECM_TOP_LEVEL})
 add_library(ecm STATIC
     src/Ecm.cpp
     src/MapCache.cpp
+    src/Obstacles.cpp
     src/GroundQuery.cpp
     src/Path.cpp
     src/Heightfield.cpp
@@ -45,4 +46,7 @@ if(ECM_BUILD_TESTS)
     add_executable(multifloor_tests tests/multifloor_tests.cpp)
     target_link_libraries(multifloor_tests PRIVATE ecm::ecm)
     add_test(NAME ecm_multifloor COMMAND multifloor_tests)
+    add_executable(obstacle_tests tests/obstacle_tests.cpp)
+    target_link_libraries(obstacle_tests PRIVATE ecm::ecm)
+    add_test(NAME ecm_obstacles COMMAND obstacle_tests)
 endif()

@@ -1185,6 +1185,7 @@ std::shared_ptr<const LayerNavigation> MultiLayerQuery::prepare(const Map &map)
     // Free space per surface: present in both charts' grids and not in a forbidden area. (Testing
     // the contour polygons instead would scan every boundary segment per cell.)
     std::vector<uint8_t> forbidden(data.floors.surfaces.size());
+    if (map.obstacleCells_) forbidden = *map.obstacleCells_;
     for (std::size_t a = 0; a < data.areaNumbers.size(); ++a)
         if (std::find(map.forbiddenAreas.begin(), map.forbiddenAreas.end(), data.areaNumbers[a]) !=
             map.forbiddenAreas.end())

@@ -21,9 +21,14 @@ void validateSettings(const ActorSettings &settings, const ecm::Map &map)
 }
 struct Navigation
 {
+    std::shared_ptr<const ecm::Map> base;
     std::shared_ptr<const ecm::Map> map;
     ecm::GroundQuery ground;
-    explicit Navigation(std::shared_ptr<const ecm::Map> source):map(std::move(source)),ground(*map){}
+    explicit Navigation(std::shared_ptr<const ecm::Map> source, const std::vector<ecm::Obstacle> &obstacles = {})
+        :base(source),map(obstacles.empty()?std::move(source):
+            std::make_shared<const ecm::Map>(ecm::updateObstacles(*source,obstacles))),ground(*map){}
+    Navigation(std::shared_ptr<const ecm::Map> source, std::shared_ptr<const ecm::Map> updated)
+        :base(std::move(source)),map(std::move(updated)),ground(*map){}
 };
 struct Agent
 {
@@ -47,6 +52,7 @@ struct Crowd::Impl
     std::vector<CrowdActor> actors;
     std::vector<Agent> agents;
     std::vector<std::shared_ptr<Navigation>> navigation;
+    std::vector<ecm::Obstacle> obstacles;
     ActorId nextId=1;
     std::size_t planCursor=0;
     bool paused=true;
@@ -201,9 +207,9 @@ ActorId Crowd::add(std::shared_ptr<const ecm::Map> map,ecm::Vec3 start,ecm::Vec3
     if(!map||!finite(start)||!finite(destination))throw std::invalid_argument("Actor needs a map and finite endpoints.");
     validateSettings(settings,*map);
     auto &w=*impl_;
-    auto found=std::find_if(w.navigation.begin(),w.navigation.end(),[&](const auto &n){return n->map==map;});
+    auto found=std::find_if(w.navigation.begin(),w.navigation.end(),[&](const auto &n){return n->base==map;});
     const bool known=found!=w.navigation.end();
-    auto nav=known?*found:std::make_shared<Navigation>(map);
+    auto nav=known?*found:std::make_shared<Navigation>(map,w.obstacles);
     if(!w.navigation.empty()&&!nav->ground.sharesScene(w.navigation.front()->ground))
         throw std::invalid_argument("All crowd maps must share the same prepared physical scene.");
     ecm::GroundLocation ground,checked;
@@ -221,7 +227,7 @@ ActorId Crowd::add(std::shared_ptr<const ecm::Map> map,ecm::Vec3 start,ecm::Vec3
            (nav->ground.sameFloor(ground,other.state.ground)||w.agents[i].navigation->ground.sameFloor(other.state.ground,ground)))
             throw std::invalid_argument("Spawn overlaps another actor on the same floor.");
     }
-    ecm::preparePathQueries(*map,settings.radius);
+    ecm::preparePathQueries(*nav->map,settings.radius);
     if(!known&&std::find(w.navigation.begin(),w.navigation.end(),nav)==w.navigation.end())w.navigation.push_back(nav);
     CrowdActor actor;
     actor.id=w.nextId++;actor.settings=settings;actor.state.ground=ground;
@@ -240,7 +246,8 @@ std::size_t Crowd::addRandom(std::shared_ptr<const ecm::Map> map, std::size_t co
     if(!map||count<1||count>1000)throw std::invalid_argument("Random spawning needs a map and a count from 1 to 1000.");
     validateSettings(settings,*map);
     auto &w=*impl_;
-    auto nav=std::make_shared<Navigation>(map);
+    auto found=std::find_if(w.navigation.begin(),w.navigation.end(),[&](const auto &n){return n->base==map;});
+    auto nav=found!=w.navigation.end()?*found:std::make_shared<Navigation>(map,w.obstacles);
     if(!w.navigation.empty()&&!nav->ground.sharesScene(w.navigation.front()->ground))
         throw std::invalid_argument("All crowd maps must share the same prepared physical scene.");
     w.random.seed(seed);
@@ -300,9 +307,65 @@ bool Crowd::setDestination(ActorId id,ecm::Vec3 destination)
     }
     return false;
 }
+void Crowd::setObstacles(const std::vector<ecm::Obstacle> &obstacles)
+{
+    auto &w=*impl_;
+    if(w.navigation.empty()&&!obstacles.empty())
+        throw std::logic_error("Add an actor before updating crowd obstacles, or update its ECM map before spawning.");
+    // Build and validate everything before publishing any state, including all profiles.
+    auto nextObstacles=obstacles;
+    std::vector<std::shared_ptr<Navigation>> navigation;
+    navigation.reserve(w.navigation.size());
+    for(const auto &old:w.navigation)
+        navigation.push_back(std::make_shared<Navigation>(old->base,
+            std::make_shared<const ecm::Map>(ecm::updateObstacles(*old->map,obstacles))));
+    std::vector<std::shared_ptr<Navigation>> assignments;
+    std::vector<bool> replan;
+    assignments.reserve(w.actors.size());replan.reserve(w.actors.size());
+    for(std::size_t i=0;i<w.actors.size();++i)
+    {
+        const auto &a=w.actors[i];const auto &m=w.agents[i];
+        const auto index=std::size_t(std::find(w.navigation.begin(),w.navigation.end(),m.navigation)-w.navigation.begin());
+        const auto &nav=navigation[index];
+        ecm::GroundLocation checked;
+        if(!nav->ground.move(a.state.ground,a.state.ground.position,checked,a.settings.radius))
+            throw std::invalid_argument("Obstacle update would cover a live actor or its radius clearance.");
+        if(nav->map->stats.rebuiltCharts)ecm::preparePathQueries(*nav->map,a.settings.radius);
+        bool invalid=a.routePending||a.state.status==ActorStatus::Blocked;
+        auto from=a.state.ground;
+        if(!m.reachedGoal&&!invalid)
+            for(std::size_t k=m.waypoint;k<m.route.points.size();++k)
+            {
+                ecm::GroundLocation target,next;
+                if(!nav->ground.locate(m.route.points[k],target)||
+                   !nav->ground.move(from,m.route.points[k],next,a.settings.radius)||next.surface!=target.surface)
+                {invalid=true;break;}
+                from=next;
+            }
+        assignments.push_back(nav);replan.push_back(invalid);
+    }
+    w.navigation.swap(navigation);w.obstacles.swap(nextObstacles);
+    for(std::size_t i=0;i<w.actors.size();++i)
+    {
+        auto &a=w.actors[i];auto &m=w.agents[i];
+        m.navigation=std::move(assignments[i]);m.yieldSeconds=0;
+        if(!replan[i])continue;
+        a.routePending=true;a.waitingSeconds=0;a.state.status=ActorStatus::Waiting;
+        a.state.speed=0;a.state.velocity={};
+        m.cooldown=0;m.route={};m.remaining.clear();m.waypoint=0;m.bestRemaining=INFINITY;
+        m.directGoal=false;m.previous=a.state.ground.position;
+    }
+}
 void Crowd::reset()
 {
-    auto &w=*impl_;w.accumulator=0;w.paused=true;w.planCursor=0;
+    auto &w=*impl_;
+    for(std::size_t i=0;i<w.actors.size();++i)
+    {
+        ecm::GroundLocation checked;
+        if(!w.agents[i].navigation->ground.move(w.agents[i].origin,w.agents[i].origin.position,checked,w.actors[i].settings.radius))
+            throw std::invalid_argument("An obstacle covers an actor reset position.");
+    }
+    w.accumulator=0;w.paused=true;w.planCursor=0;
     for(std::size_t i=0;i<w.actors.size();++i)
     {
         auto &a=w.actors[i];auto &m=w.agents[i];

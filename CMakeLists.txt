@@ -70,6 +70,7 @@ target_link_libraries(viewer_ui PUBLIC glfw OpenGL::GL)
 
 add_library(viewer_core STATIC
     src/viewer/ActorLayer.cpp
+    src/viewer/ObstacleLayer.cpp
     src/viewer/Camera.cpp
     src/viewer/StageCamera.cpp
     src/viewer/RtxView.cpp)
@@ -92,7 +93,7 @@ if(BUILD_TESTING)
     add_test(NAME movie_recorder COMMAND movie_recorder_tests "${CMAKE_CURRENT_BINARY_DIR}/movie-tests-$<CONFIG>")
     set_tests_properties(movie_recorder PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     if(EXISTS "${ECM_OVSTAGE_TEST_BINARY_DIR}")
-        add_executable(viewer_actor_layer_tests src/viewer/tests/actor_layer_tests.cpp src/viewer/ActorLayer.cpp)
+        add_executable(viewer_actor_layer_tests src/viewer/tests/actor_layer_tests.cpp src/viewer/ActorLayer.cpp src/viewer/ObstacleLayer.cpp)
         target_include_directories(viewer_actor_layer_tests PRIVATE src/viewer)
         target_link_libraries(viewer_actor_layer_tests PRIVATE ecm_ovstage::ecm_ovstage)
         target_compile_definitions(viewer_actor_layer_tests PRIVATE ACTOR_TEST_OVSTAGE_BIN="${ECM_OVSTAGE_TEST_BINARY_DIR}")

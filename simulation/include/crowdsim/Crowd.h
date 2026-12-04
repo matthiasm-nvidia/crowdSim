@@ -1,5 +1,6 @@
 #pragma once
 #include <crowdsim/Simulation.h>
+#include <ecm/Obstacles.h>
 #include <cstdint>
 
 namespace crowdsim
@@ -52,12 +53,21 @@ class Crowd
                           const ActorSettings &settings, uint64_t seed);
     bool remove(ActorId id);
     bool setDestination(ActorId id, ecm::Vec3 destination);
+    // Replace all scene obstacles between ticks. Builds changed charts synchronously and
+    // switches every permission profile together. Valid remaining routes are retained;
+    // invalid/previously blocked routes enter the normal two-per-tick planning queue.
+    // Throws without changing the crowd if geometry is invalid or a live actor would be
+    // covered (including radius clearance). Blocked destinations are allowed and can reopen.
+    // New actors automatically use the current obstacles with their supplied base map.
+    // Requires an existing actor for a nonempty set; before spawning use updateObstacles().
+    void setObstacles(const std::vector<ecm::Obstacle> &obstacles);
     const CrowdActor *find(ActorId id) const;
     const std::vector<CrowdActor> &actors() const;
     const CrowdStats &stats() const;
     void setProfiling(bool enabled); // Resets cumulative timings; disabled by default.
     const CrowdTimings &timings() const;
     // Restore the collision-free group checkpoint recorded on the last successful add.
+    // Throws without resetting if an obstacle now covers a checkpoint position.
     void reset();
     void setPaused(bool paused);
     bool paused() const;

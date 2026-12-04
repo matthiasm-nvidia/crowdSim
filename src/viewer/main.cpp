@@ -13,11 +13,13 @@
 #include <GLFW/glfw3.h>
 #include <ecm_ovstage/EcmOverlay.h>
 #include <crowdsim/Crowd.h>
+#include <crowdsim/ObstaclePlacement.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -318,8 +320,29 @@ struct Options
     fs::path screenshot; // written after the scene (and ECM) are shown, then the viewer exits
     int profileFrames = 0;
     int actorCount = 0;
+    int obstacleCount = 0, obstaclesPerUpdate = 1;
+    float obstacleInterval = 1;
+    bool moveObstacles = false;
     fs::path movie;
     int movieFrames = 0;
+};
+
+std::vector<crowdsim::CrowdActor> obstacleActors(const crowdsim::Crowd *crowd)
+{
+    if(!crowd)return {};
+    auto actors=crowd->actors();
+    for(const auto &actor:crowd->actors())
+    {
+        auto visible=actor;
+        visible.state.ground.position=crowd->renderPosition(actor.id);
+        actors.push_back(visible);
+    }
+    return actors;
+}
+struct ObstacleStressTimings
+{
+    std::size_t updates=0,moved=0,lastMoved=0;
+    double placement=0,navigation=0,crowd=0,display=0,overlay=0,path=0,total=0,maximum=0;
 };
 
 int run(const Options &options)
@@ -380,6 +403,21 @@ int run(const Options &options)
     double crowdMetersPerUnit = 1;
     int actorCount = options.actorCount > 0 ? options.actorCount : (options.actor && !options.crowd ? 1 : 100);
     bool spawnActor = false;
+    int obstacleCount = options.obstacleCount>0?options.obstacleCount:10;
+    bool autoAddObstacles=options.obstacleCount>0;
+    bool addObstacles = false;
+    std::vector<ecm::Obstacle> obstacles;
+    std::string obstacleInfo;
+    bool moveObstacles=false;
+    int obstaclesPerUpdate=options.obstaclesPerUpdate;
+    float obstacleInterval=options.obstacleInterval;
+    double nextObstacleMove=0;
+    ecm::MapCache::Result obstacleBaseMap;
+    std::unique_ptr<crowdsim::BoxObstacleMotion> obstacleMotion;
+    ObstacleStressTimings obstacleTimings;
+    bool measureObstacleOverlay=false,measureObstaclePath=false;
+    std::deque<double> recentFrameTimes;
+    double lastSimulationMs=0,lastPlanningMs=0;
     bool autoSpawnActor = options.actor;
     std::vector<double> areaWeights;
     ecm_ovstage::EcmDisplay ecmDisplay;
@@ -425,8 +463,13 @@ int run(const Options &options)
         auto &io = ImGui::GetIO();
         bool skipSimulationDelta = discardLiveDelta;
         discardLiveDelta = false;
+        if(rtx.loaded()&&!skipSimulationDelta)
+        {
+            recentFrameTimes.push_back(1000*io.DeltaTime);
+            if(recentFrameTimes.size()>120)recentFrameTimes.pop_front();
+        }
         const bool profileReady = options.profileFrames > 0 && rtx.loaded() && actions.pending.empty() &&
-            !createEcm && !pendingEcm.valid() && !autoSpawnActor && (!options.actor || simulation);
+            !createEcm && !pendingEcm.valid() && !autoSpawnActor && !autoAddObstacles && (!options.actor || simulation);
         if (profileReady) ++profileReadyFrames;
         const bool profile = profileReady && profileReadyFrames > 30;
         if (profile && profiledFrames == 0) profileStarted = frameStarted;
@@ -639,6 +682,41 @@ int run(const Options &options)
                     ImGui::InputInt("Actor count", &actorCount, 1, 100);
                     actorCount = std::clamp(actorCount, 1, 1000);
                     if (viewer::imgui_widgets::button_full_width("Spawn actors")) spawnActor = true;
+                    ImGui::InputInt("Obstacle count", &obstacleCount, 1, 10);
+                    obstacleCount = std::clamp(obstacleCount, 1, 1000);
+                    if (viewer::imgui_widgets::button_full_width("Add obstacles")) addObstacles = true;
+                    ImGui::TextWrapped("Boxes: 0.5-1.5 m per side.");
+                    if (!obstacleInfo.empty()) ImGui::TextWrapped("%s", obstacleInfo.c_str());
+                    if(ImGui::Checkbox("Move obstacles",&moveObstacles))
+                    {
+                        nextObstacleMove=glfwGetTime()+obstacleInterval;
+                        measureObstacleOverlay=measureObstaclePath=false;
+                        if(moveObstacles)
+                        {
+                            obstacleTimings={};recentFrameTimes.clear();
+                            if(simulation)simulation->setProfiling(true);
+                        }
+                    }
+                    bool motionSettings=ImGui::InputInt("Obstacles per update",&obstaclesPerUpdate,1,10);
+                    obstaclesPerUpdate=std::clamp(obstaclesPerUpdate,1,1000);
+                    motionSettings|=ImGui::InputFloat("Update interval (s)",&obstacleInterval,.1f,1.0f,2);
+                    if(!std::isfinite(obstacleInterval))obstacleInterval=1.0f;
+                    obstacleInterval=std::clamp(obstacleInterval,.1f,60.0f);
+                    if(motionSettings)nextObstacleMove=glfwGetTime()+obstacleInterval;
+                    ImGui::TextWrapped("Boxes jump up to 1 m per update while actors run.");
+                    if(moveObstacles&&(!simulation||obstacles.empty()))ImGui::TextWrapped("Spawn actors and add boxes to start.");
+                    if(moveObstacles||obstacleTimings.updates)
+                    {
+                        double sum=0,maximum=0;
+                        for(const auto ms:recentFrameTimes){sum+=ms;maximum=std::max(maximum,ms);}
+                        const double average=recentFrameTimes.empty()?0:sum/recentFrameTimes.size();
+                        ImGui::Text("Frame avg/max: %.1f / %.1f ms",average,maximum);
+                        ImGui::TextWrapped("Simulation: %.1f ms; planning: %.1f ms",lastSimulationMs,lastPlanningMs);
+                        ImGui::Text("Moves: %zu; last batch: %zu",obstacleTimings.moved,obstacleTimings.lastMoved);
+                        ImGui::Text("Update last/max: %.1f / %.1f ms",obstacleTimings.total,obstacleTimings.maximum);
+                        ImGui::TextWrapped("Place %.1f; map %.1f; crowd %.1f ms",obstacleTimings.placement,obstacleTimings.navigation,obstacleTimings.crowd);
+                        ImGui::TextWrapped("Boxes %.1f; overlay %.1f; path %.1f ms",obstacleTimings.display,obstacleTimings.overlay,obstacleTimings.path);
+                    }
                 }
                 if (viewer::imgui_widgets::button_full_width("Clear ECM"))
                     clearEcm = true;
@@ -762,11 +840,14 @@ int run(const Options &options)
             }
             if (simulation)
             {
-                const double started = options.profileFrames > 0 ? glfwGetTime() : 0;
+                const double started = glfwGetTime();
+                const double planningBefore=simulation->timings().planning;
                 const double elapsed = recorder.active() ? (recorder.frames() ? 1.0 / recorder.fps() : 0) :
                     (skipSimulationDelta ? 0 : io.DeltaTime);
                 simulation->advance(elapsed);
-                const double advanced = options.profileFrames > 0 ? glfwGetTime() : 0;
+                const double advanced = glfwGetTime();
+                lastSimulationMs=(advanced-started)*1000;
+                lastPlanningMs=simulation->timings().planning-planningBefore;
                 std::vector<viewer::ActorInstance> instances;
                 for (const auto &actor : simulation->actors())
                     instances.push_back({actor.id, simulation->renderPosition(actor.id), actor.settings.radius,
@@ -912,6 +993,12 @@ int run(const Options &options)
                 if (!ecmCache || ecmCache->scene().areaNumbers() != preparedCache->scene().areaNumbers())
                     areaWeights.assign(preparedCache->scene().areaNumbers().size(), 1);
                 pendingEcm = {};
+                rtx.setObstacles({});
+                obstacles.clear();
+                obstacleInfo.clear();
+                obstacleBaseMap.reset();obstacleMotion.reset();moveObstacles=false;
+                measureObstacleOverlay=measureObstaclePath=false;obstacleTimings={};
+                navigationMap.reset();
                 ecmCache = std::move(preparedCache);
                 ecmMap.reset();
                 ecmPath.reset();
@@ -932,7 +1019,24 @@ int run(const Options &options)
         {
             try
             {
-                navigationMap = pendingEcm.get();
+                auto readyMap = pendingEcm.get();
+                const auto readyBase=readyMap;
+                if (!obstacles.empty())
+                {
+                    actions.loading = true;
+                    try
+                    {
+                        withBusyDialog(window.handle, "Updating obstacles", [&](const Status &status) {
+                            status("Updating routes around existing boxes...");
+                            readyMap = std::make_shared<const ecm::Map>(ecm::updateObstacles(*readyMap, obstacles));
+                        });
+                    }
+                    catch (...) { actions.loading = false; throw; }
+                    actions.loading = false;
+                    discardLiveDelta = true;
+                }
+                navigationMap = std::move(readyMap);
+                obstacleBaseMap=readyBase;obstacleMotion.reset();
                 ecmMap = *navigationMap; // keep display changes separate from immutable cached maps
                 ecmMap->settings.actorRadius = ecmSettings.actorRadius;
                 if (autoSpawnActor)
@@ -998,6 +1102,7 @@ int run(const Options &options)
         }
         if (computePath && ecmMap && !clearEcm)
         {
+            const double pathStarted=glfwGetTime();
             computePath = false;
             ecmPath.reset();
             try
@@ -1033,6 +1138,14 @@ int run(const Options &options)
                 pathInfo = e.what();
             }
             updateOverlay = true;
+            if(measureObstaclePath)
+            {
+                obstacleTimings.path=(glfwGetTime()-pathStarted)*1000;
+                obstacleTimings.total+=obstacleTimings.path;
+                obstacleTimings.maximum=std::max(obstacleTimings.maximum,obstacleTimings.total);
+                measureObstaclePath=false;
+                measureObstacleOverlay=true;nextObstacleMove=INFINITY;
+            }
         }
         if (spawnActor)
         {
@@ -1044,7 +1157,7 @@ int run(const Options &options)
                     settings.radius = ecmSettings.actorRadius;
                     settings.height = navigationMap->settings.actorHeight;
                     auto batch = std::make_unique<crowdsim::Crowd>();
-                    if (options.profileFrames > 0) batch->setProfiling(true);
+                    if (options.profileFrames > 0||moveObstacles) batch->setProfiling(true);
                     std::random_device random;
                     const uint64_t seed = options.profileFrames > 0 ? 42 : (uint64_t(random()) << 32) ^ uint64_t(random());
                     const auto requested = std::size_t(std::clamp(actorCount, 1, 1000));
@@ -1063,8 +1176,117 @@ int run(const Options &options)
                     error = e.what();
                 }
         }
+        const bool autoObstacleBatch=autoAddObstacles&&navigationMap&&ecmMap&&!pendingEcm.valid()&&
+            (!options.actor||simulation)&&!clearEcm;
+        if(autoObstacleBatch){addObstacles=true;autoAddObstacles=false;}
+        if (addObstacles)
+        {
+            addObstacles = false;
+            if (navigationMap && ecmMap && !clearEcm && !pendingEcm.valid())
+                try
+                {
+                    const auto requested = std::size_t(std::clamp(obstacleCount, 1, 1000));
+                    const auto protectedActors=obstacleActors(simulation.get());
+                    std::random_device random;
+                    const uint64_t seed = options.profileFrames>0?42:(uint64_t(random()) << 32) ^ uint64_t(random());
+                    auto combined = obstacles;
+                    std::shared_ptr<const ecm::Map> nextMap;
+                    std::optional<ecm::Map> nextDisplay;
+                    std::size_t added = 0;
+                    actions.loading = true;
+                    withBusyDialog(window.handle, "Adding obstacles", [&](const Status &status) {
+                        status("Finding free floor for boxes...");
+                        auto boxes = crowdsim::placeRandomBoxObstacles(*navigationMap, protectedActors, obstacles, requested, seed);
+                        added = boxes.size();
+                        if (!added) return;
+                        combined.insert(combined.end(), boxes.begin(), boxes.end());
+                        status("Updating routes around boxes...");
+                        nextMap = std::make_shared<const ecm::Map>(ecm::updateObstacles(*navigationMap, combined));
+                        nextDisplay = *nextMap;
+                        nextDisplay->settings.actorRadius = ecmSettings.actorRadius;
+                        status("Adding boxes to the scene...");
+                        rtx.setObstacles(combined);
+                        try { if (simulation) simulation->setObstacles(combined); }
+                        catch (...) { rtx.setObstacles(obstacles); throw; }
+                    });
+                    actions.loading = false;
+                    if (added)
+                    {
+                        navigationMap = std::move(nextMap);
+                        ecmMap = std::move(nextDisplay);
+                        obstacles.swap(combined);
+                        ecmPath.reset();
+                        pathInfo = "Recomputing route around boxes...";
+                        computePath = updateOverlay = true;
+                    }
+                    obstacleInfo = "Added " + std::to_string(added) + " of " + std::to_string(requested) +
+                        " boxes (" + std::to_string(obstacles.size()) + " total).";
+                    if (added < requested) obstacleInfo += " Not enough free, flat floor for the rest.";
+                    std::printf("Obstacles: %s\n",obstacleInfo.c_str());
+                    if(autoObstacleBatch&&options.moveObstacles)
+                    {
+                        moveObstacles=true;nextObstacleMove=glfwGetTime()+obstacleInterval;
+                        if(simulation)simulation->setProfiling(true);
+                    }
+                    error.clear();
+                }
+                catch (const std::exception &e)
+                {
+                    actions.loading = false;
+                    error = e.what();
+                }
+            discardLiveDelta = true;
+        }
+        const bool canMoveObstacles=moveObstacles&&simulation&&!simulation->paused()&&!obstacles.empty()&&
+            navigationMap&&obstacleBaseMap&&ecmMap&&!clearEcm&&!createEcm&&!pendingEcm.valid()&&actions.pending.empty();
+        if(!canMoveObstacles)nextObstacleMove=glfwGetTime()+obstacleInterval;
+        else if(!measureObstaclePath&&!discardLiveDelta&&glfwGetTime()>=nextObstacleMove)
+        {
+            const double started=glfwGetTime();
+            try
+            {
+                if(!obstacleMotion)obstacleMotion=std::make_unique<crowdsim::BoxObstacleMotion>(*obstacleBaseMap,42);
+                auto batch=obstacleMotion->propose(obstacleActors(simulation.get()),obstacles,std::size_t(obstaclesPerUpdate));
+                const double placed=glfwGetTime();
+                obstacleTimings.lastMoved=batch.moved;
+                obstacleTimings.placement=(placed-started)*1000;
+                obstacleTimings.navigation=obstacleTimings.crowd=obstacleTimings.display=0;
+                obstacleTimings.overlay=obstacleTimings.path=0;
+                if(batch.moved)
+                {
+                    auto nextMap=std::make_shared<const ecm::Map>(ecm::updateObstacles(*navigationMap,batch.obstacles));
+                    auto nextDisplay=*nextMap;nextDisplay.settings.actorRadius=ecmSettings.actorRadius;
+                    const double rebuilt=glfwGetTime();
+                    obstacleTimings.navigation=(rebuilt-placed)*1000;
+                    rtx.setObstacles(batch.obstacles);
+                    const double displayed=glfwGetTime();
+                    obstacleTimings.display=(displayed-rebuilt)*1000;
+                    try { simulation->setObstacles(batch.obstacles); }
+                    catch (...) { rtx.setObstacles(obstacles);throw; }
+                    obstacleTimings.crowd=(glfwGetTime()-displayed)*1000;
+                    navigationMap=std::move(nextMap);ecmMap=std::move(nextDisplay);
+                    obstacles.swap(batch.obstacles);
+                    ecmPath.reset();computePath=updateOverlay=true;
+                    measureObstacleOverlay=measureObstaclePath=true;
+                    ++obstacleTimings.updates;obstacleTimings.moved+=batch.moved;
+                    // Include preview/overlay work below and next frame in the reported cost.
+                    nextObstacleMove=INFINITY;
+                }
+                else nextObstacleMove=glfwGetTime()+obstacleInterval;
+                obstacleTimings.total=(glfwGetTime()-started)*1000;
+                obstacleTimings.maximum=std::max(obstacleTimings.maximum,obstacleTimings.total);
+            }
+            catch(const std::exception &e)
+            {
+                moveObstacles=false;measureObstacleOverlay=measureObstaclePath=false;
+                error=std::string("Obstacle motion stopped: ")+e.what();
+                std::fprintf(stderr,"%s\n",error.c_str());
+            }
+        }
         if ((clearEcm || updateOverlay) && rtx.loaded())
         {
+            const double overlayStarted=glfwGetTime();
+            const bool removeObstacles = clearEcm;
             if (clearEcm)
             {
                 pendingEcm = {};
@@ -1075,11 +1297,16 @@ int run(const Options &options)
                 pickInfo.clear();
                 ecmCache.reset();
                 navigationMap.reset();
+                obstacles.clear();
+                obstacleInfo.clear();
+                obstacleBaseMap.reset();obstacleMotion.reset();moveObstacles=false;
+                measureObstacleOverlay=measureObstaclePath=false;obstacleTimings={};
                 areaWeights.clear();
             }
             clearEcm = updateOverlay = false;
             try
             {
+                if (removeObstacles) rtx.setObstacles({});
                 const ecm_ovstage::PathEndpoints endpoints{pathStart, pathGoal};
                 rtx.setOverlay(ecmMap ? ecm_ovstage::ecmOverlayLayer(*ecmMap, ecmDisplay, rtx.overlayRoot(),
                     showPath && ecmPath ? &*ecmPath : nullptr,
@@ -1089,6 +1316,20 @@ int run(const Options &options)
             catch (const std::exception &e)
             {
                 error = e.what();
+            }
+            if(measureObstacleOverlay)
+            {
+                const double elapsed=(glfwGetTime()-overlayStarted)*1000;
+                obstacleTimings.overlay+=elapsed;obstacleTimings.total+=elapsed;
+                obstacleTimings.maximum=std::max(obstacleTimings.maximum,obstacleTimings.total);
+                measureObstacleOverlay=false;
+                if(!measureObstaclePath)
+                {
+                    nextObstacleMove=glfwGetTime()+obstacleInterval;
+                    std::printf("Obstacle update: %zu moved; %.2f ms total (place %.2f, map %.2f, crowd %.2f, boxes %.2f, overlay %.2f, path %.2f)\n",
+                        obstacleTimings.lastMoved,obstacleTimings.total,obstacleTimings.placement,obstacleTimings.navigation,
+                        obstacleTimings.crowd,obstacleTimings.display,obstacleTimings.overlay,obstacleTimings.path);
+                }
             }
         }
         if (updateAreaMarkers && rtx.loaded())
@@ -1125,6 +1366,10 @@ int run(const Options &options)
                 presentLoadedFrame = true;
                 // Discard pending results and prepared data belonging to the previous stage.
                 simulation.reset();
+                obstacles.clear();
+                obstacleInfo.clear();
+                obstacleBaseMap.reset();obstacleMotion.reset();moveObstacles=false;
+                measureObstacleOverlay=measureObstaclePath=false;obstacleTimings={};
                 navigationMap.reset();
                 pendingEcm = {};
                 ecmCache.reset();
@@ -1189,6 +1434,24 @@ int wmain(int argc, wchar_t **argv)
                     throw std::invalid_argument("Actor count must be 1..1000.");
                 options.crowd = options.actor = options.createEcm = true;
             }
+            else if(arg==L"--obstacles"&&i+1<argc)
+            {
+                options.obstacleCount=std::stoi(argv[++i]);
+                if(options.obstacleCount<1||options.obstacleCount>1000)throw std::invalid_argument("Obstacle count must be 1..1000.");
+                options.createEcm=true;
+            }
+            else if(arg==L"--move-obstacles")options.moveObstacles=true;
+            else if(arg==L"--obstacles-per-update"&&i+1<argc)
+            {
+                options.obstaclesPerUpdate=std::stoi(argv[++i]);
+                if(options.obstaclesPerUpdate<1||options.obstaclesPerUpdate>1000)throw std::invalid_argument("Obstacles per update must be 1..1000.");
+            }
+            else if(arg==L"--obstacle-interval"&&i+1<argc)
+            {
+                options.obstacleInterval=std::stof(argv[++i]);
+                if(!std::isfinite(options.obstacleInterval)||options.obstacleInterval<.1f||options.obstacleInterval>60)
+                    throw std::invalid_argument("Obstacle interval must be 0.1..60 seconds.");
+            }
             else if (arg == L"--top")
                 options.topView = true;
             else if (arg == L"--line-width" && i + 1 < argc)
@@ -1214,6 +1477,10 @@ int wmain(int argc, wchar_t **argv)
                           "  --actor       create ECM and start one actor with random endpoints\n"
                           "  --crowd       create ECM and start 100 actors with random endpoints\n"
                           "  --actors N    create ECM and start N actors (1..1000)\n"
+                          "  --obstacles N add N random boxes after ECM/actor setup (1..1000)\n"
+                          "  --move-obstacles continuously relocate boxes while actors run\n"
+                          "  --obstacles-per-update N  boxes visited per interval (default 1)\n"
+                          "  --obstacle-interval S     idle seconds between updates (default 1)\n"
                           "  --top         look straight down at the scene\n"
                           "  --profile-frames N  print frame timings and exit after N frames (actor seed 42)\n"
                           "  --record FILE      record the rendered view to a 30 FPS MP4\n"
@@ -1228,6 +1495,8 @@ int wmain(int argc, wchar_t **argv)
         }
         if (options.movieFrames > 0 && options.movie.empty())
             throw std::invalid_argument("--record-frames requires --record output.mp4.");
+        if(options.moveObstacles&&(options.obstacleCount==0||!options.actor))
+            throw std::invalid_argument("--move-obstacles requires --obstacles N and --actor/--crowd/--actors N.");
         return run(options);
     }
     catch (const std::exception &e)

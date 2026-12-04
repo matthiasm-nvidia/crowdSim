@@ -1,5 +1,7 @@
 #include "ActorLayer.h"
+#include "ObstacleLayer.h"
 #include <ecm_ovstage/StageData.h>
+#include <ecm_ovstage/StageMesh.h>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -61,5 +63,30 @@ void meshes(bool zUp)
     const auto remaining=stage::read(scene.handle,3,{"points"});
     expect(!remaining.count("/Viewer/Actor_17")&&remaining.count("/Viewer/Actor_91"),"Removing an actor replaces geometry by stable ID.");
 }
+void obstacles()
+{
+    Stage scene;stage::ReferencedLayer layer;
+    ovstage_population_desc_t population{};population.domains=OVSTAGE_POPULATION_DOMAIN_RENDERING;
+    stage::populationWait(scene.handle,ovstage_population_open_usd_from_string_with_desc(
+        scene.handle,stage::str("#usda 1.0\ndef Xform \"Viewer\" {}\n"),1,0,&population,1));
+    stage::seal(scene.handle,1);
+    ecm::Obstacle obstacle;obstacle.id=7;
+    obstacle.mesh={{{-1,0,-1},{1,0,-1},{1,2,1}},{0,1,2}};
+    obstacle.transform[0]=2;obstacle.transform[5]=3;obstacle.transform[10]=4;
+    obstacle.transform[12]=5;obstacle.transform[13]=7;obstacle.transform[14]=11;
+    layer.replace(scene.handle,2,viewer::obstaclesLayer("/Viewer",{obstacle}));stage::seal(scene.handle,2);
+    stage::hierarchy(scene.handle,2);
+    const auto snapshot=stage::read(scene.handle,2,{"points","faceVertexIndices","extent","primvars:displayColor"});
+    const auto &prim=snapshot.at("/Viewer/Obstacles/Obstacle_7");
+    const auto &points=prim.at("points").numbers;
+    const std::vector<double> expected{3,7,7,7,7,7,7,13,15};
+    expect(points==expected,"Obstacle render vertices bake the exact collision mesh transform.");
+    expect(prim.at("extent").numbers==std::vector<double>({3,7,7,7,13,15}),"Obstacle render bounds match transformed collision geometry.");
+    expect(prim.at("faceVertexIndices").numbers==std::vector<double>({0,1,2}),"Obstacle triangle winding is preserved.");
+    expect(ecm_ovstage::extractStageTriangles(scene.handle,2,"/Viewer").mesh.indices.empty(),
+        "Runtime obstacles are excluded from static floor preparation.");
+    layer.replace(scene.handle,3,viewer::obstaclesLayer("/Viewer",{}));stage::seal(scene.handle,3);
+    expect(!stage::read(scene.handle,3,{"points"}).count("/Viewer/Obstacles/Obstacle_7"),"Clearing removes obstacle render geometry.");
 }
-int main(){try{Runtime runtime;meshes(false);meshes(true);std::puts("Actor layer tests passed.");return 0;}catch(const std::exception &e){std::fprintf(stderr,"Actor layer tests failed: %s\n",e.what());return 1;}}
+}
+int main(){try{Runtime runtime;meshes(false);meshes(true);obstacles();std::puts("Actor/obstacle layer tests passed.");return 0;}catch(const std::exception &e){std::fprintf(stderr,"Actor layer tests failed: %s\n",e.what());return 1;}}

@@ -20,6 +20,8 @@ struct PreparedData;
 struct PathQuery;
 struct MultiLayerQuery;
 struct LayerNavigation;
+struct MapBuilder;
+struct ObstacleRasterizer;
 }
 struct Vec3
 {
@@ -110,6 +112,8 @@ struct BuildStats
     // Subtimings of voronoiMs: site setup/diagram construction, then medial-axis extraction/sampling.
     double voronoiDiagramMs = 0, medialAxisMs = 0;
     double areaRasterizeMs = 0, maskMs = 0;
+    // Last obstacle update: charts reconstructed or retained, and blocked physical surfaces.
+    std::size_t rebuiltCharts = 0, reusedCharts = 0, obstacleCells = 0;
 };
 
 struct Map
@@ -136,6 +140,10 @@ struct Map
   private:
     std::shared_ptr<const detail::PreparedData> prepared_;
     std::shared_ptr<const detail::LayerNavigation> navigation_;
+    // Obstacle occupancy by physical surface ID. Physical preparation remains unchanged.
+    std::shared_ptr<const std::vector<uint8_t>> obstacleCells_;
+    friend struct detail::MapBuilder;
+    friend struct detail::ObstacleRasterizer;
     friend Map build(const PreparedScene &, const std::vector<double> &);
     friend struct detail::PathQuery;
     friend struct detail::MultiLayerQuery;
@@ -189,7 +197,7 @@ bool retractPoint(const Map &map, const Vec3 &point, Retraction &result, double 
 
 // Controller-independent, unweighted shortest route on the sampled medial axis between
 // retractions, optionally shortened and rounded inside a clearance corridor.
-// No terrain triangle traversal, moving obstacles, or other actors.
+// No terrain triangle traversal or other actors. Obstacle updates produce new map snapshots.
 // Endpoints are vertically projected onto the closest prepared surface by height. Outside/blocked
 // endpoints and disconnected routes return false and clear result. Bad settings throw.
 // Axis mode preserves bends and A'/B'. In both modes actorRadius is checked on
@@ -231,6 +239,8 @@ class PreparedScene
     friend PreparedScene prepare(const TriangleMesh &, const BuildSettings &, const std::vector<Area> &);
     friend Map build(const PreparedScene &, const std::vector<double> &);
     friend bool raycastFloor(const PreparedScene &, const Vec3 &, const Vec3 &, Vec3 &);
+    friend struct detail::MapBuilder;
+    friend struct detail::ObstacleRasterizer;
 };
 
 PreparedScene prepare(const TriangleMesh &mesh, const BuildSettings &settings, const std::vector<Area> &areas = {});

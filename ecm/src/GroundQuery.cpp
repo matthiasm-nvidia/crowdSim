@@ -64,6 +64,7 @@ GroundQuery::GroundQuery(const Map &map)
     impl->data = map.prepared_;
     const auto &data = *impl->data;
     impl->blocked.resize(data.floors.surfaces.size());
+    if (map.obstacleCells_) impl->blocked = *map.obstacleCells_;
     if (map.layers.empty()) impl->boundaries.push_back(detail::motionIndex(map));
     else for (const auto &chart : map.layers) impl->boundaries.push_back(detail::motionIndex(chart));
     for (std::size_t a = 0; a < data.areaNumbers.size(); ++a)

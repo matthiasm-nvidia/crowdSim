@@ -4,6 +4,7 @@
 #include "MedialAxis.h"
 #include "PreparedData.h"
 #include "LayerNavigation.h"
+#include "MapBuilder.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -373,6 +374,12 @@ bool raycastFloor(const PreparedScene &scene, const Vec3 &origin, const Vec3 &di
 
 Map build(const PreparedScene &scene, const std::vector<double> &areaWeights)
 {
+    return detail::MapBuilder::build(scene, areaWeights);
+}
+
+Map detail::MapBuilder::build(const PreparedScene &scene, const std::vector<double> &areaWeights,
+                            std::shared_ptr<const std::vector<uint8_t>> obstacles, const Map *previous)
+{
     const auto key = detail::permissionKey(scene, areaWeights);
     const auto &data = *scene.data_;
     const auto &settings = data.settings;
@@ -387,11 +394,14 @@ Map build(const PreparedScene &scene, const std::vector<double> &areaWeights)
         for (std::size_t a = 0; a < key.size(); ++a)
             if (key[a])
                 map.forbiddenAreas.push_back(data.areaNumbers[a]);
-        for (const auto &layer : data.layers)
+        map.obstacleCells_ = obstacles;
+        for (std::size_t chart = 0; chart < data.layers.size(); ++chart)
         {
             PreparedScene child;
-            child.data_ = layer;
-            auto built = build(child, areaWeights);
+            child.data_ = data.layers[chart];
+            auto built = build(child, areaWeights, obstacles, previous ? &previous->layers[chart] : nullptr);
+            map.stats.rebuiltCharts += built.stats.rebuiltCharts;
+            map.stats.reusedCharts += built.stats.reusedCharts;
             const auto vertexOffset = uint32_t(map.vertices.size()), edgeOffset = uint32_t(map.edges.size());
             for (auto vertex : built.vertices)
             {
@@ -421,19 +431,25 @@ Map build(const PreparedScene &scene, const std::vector<double> &areaWeights)
         }
         // Count physical surfaces once, although chart overlaps share them.
         std::vector<uint8_t> blocked(data.floors.surfaces.size());
+        if (obstacles) blocked = *obstacles;
         for (std::size_t a = 0; a < key.size(); ++a)
             if (key[a])
                 for (const auto s : data.areaCells[a])
                     blocked[s] = 1;
         map.stats.walkableCells = std::size_t(std::count(blocked.begin(), blocked.end(), uint8_t(0)));
+        map.stats.obstacleCells = obstacles ? std::count(obstacles->begin(), obstacles->end(), uint8_t(1)) : 0;
         const auto navigationStart = Clock::now();
-        map.navigation_ = detail::buildLayerNavigation(map);
+        map.navigation_ = previous && map.stats.rebuiltCharts == 0 ? previous->navigation_ : detail::buildLayerNavigation(map);
         map.stats.graphMs += msSince(navigationStart);
         return map;
     }
     const auto &grid = data.grid;
+    const auto blocked = [](const auto &cells, uint32_t surface) {
+        return surface != uint32_t(-1) && cells && (*cells)[surface];
+    };
     Map map;
     map.prepared_ = scene.data_;
+    map.obstacleCells_ = obstacles;
     map.settings = settings;
     map.areas = data.areas;
     auto &stats = map.stats;
@@ -442,9 +458,11 @@ Map build(const PreparedScene &scene, const std::vector<double> &areaWeights)
 
     auto start = Clock::now();
     auto mask = data.mask;
-    const bool restricted = std::find(key.begin(), key.end(), uint8_t(1)) != key.end();
-    // Only forbidden footprints need the stronger simplification constraint. Physical
-    // boundaries retain the original voxel-tolerance behavior in every permission variant.
+    const bool obstacleInChart = obstacles && std::any_of(grid.surfaceIds.begin(), grid.surfaceIds.end(),
+        [&](uint32_t surface) { return blocked(obstacles, surface); });
+    const bool restricted = obstacleInChart || std::find(key.begin(), key.end(), uint8_t(1)) != key.end();
+    // Subtracted footprints need conservative simplification; physical-only maps retain
+    // their original voxel-tolerance behavior.
     std::vector<uint8_t> simplificationMask(restricted ? mask.size() : 0, 1);
     for (std::size_t area = 0; area < key.size(); ++area)
         if (key[area])
@@ -456,6 +474,36 @@ Map build(const PreparedScene &scene, const std::vector<double> &areaWeights)
                 simplificationMask[cell] = 0;
             }
         }
+    if (previous)
+    {
+        bool changed = false;
+        for (std::size_t cell = 0; cell < mask.size() && !changed; ++cell)
+            if (mask[cell])
+                changed = blocked(obstacles, grid.surfaceIds[cell]) != blocked(previous->obstacleCells_, grid.surfaceIds[cell]);
+        if (!changed)
+        {
+            Map reused = *previous;
+            reused.obstacleCells_ = std::move(obstacles);
+            reused.stats.rebuiltCharts = 0;
+            reused.stats.reusedCharts = 1;
+            reused.stats.obstacleCells = reused.obstacleCells_ ?
+                std::count(reused.obstacleCells_->begin(), reused.obstacleCells_->end(), uint8_t(1)) : 0;
+            reused.stats.rasterizeMs = reused.stats.floorMs = reused.stats.areaRasterizeMs = 0;
+            reused.stats.contourMs = reused.stats.voronoiMs = reused.stats.graphMs = 0;
+            reused.stats.voronoiDiagramMs = reused.stats.medialAxisMs = 0;
+            reused.stats.maskMs = msSince(start);
+            return reused;
+        }
+    }
+    if (obstacleInChart)
+        for (std::size_t cell = 0; cell < mask.size(); ++cell)
+            if (blocked(obstacles, grid.surfaceIds[cell]))
+            {
+                mask[cell] = 0;
+                simplificationMask[cell] = 0;
+            }
+    stats.rebuiltCharts = previous ? 1 : 0;
+    stats.obstacleCells = obstacles ? std::count(obstacles->begin(), obstacles->end(), uint8_t(1)) : 0;
     stats.maskMs = msSince(start);
     start = Clock::now();
     // A projected straight boundary can span a full cell diagonal in the conservative

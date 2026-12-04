@@ -1,6 +1,7 @@
 #include "RtxView.h"
 #include "StageCamera.h"
 #include "ActorLayer.h"
+#include "ObstacleLayer.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -131,6 +132,26 @@ struct Scene
     std::string path;
     stage::ReferencedLayer overlay;
     stage::ReferencedLayer actorLayer;
+    stage::ReferencedLayer obstacleLayer;
+    std::vector<ecm::Obstacle> obstacles;
+    std::vector<std::array<double,16>> bakedObstacleTransforms;
+    bool obstaclesDirty=false;
+    void writeObstacleTranslations(const std::vector<std::size_t> &indices)
+    {
+        if(indices.empty()){obstaclesDirty=false;return;}
+        ++ordinal;
+        for(const auto i:indices)
+        {
+            const auto &m=obstacles[i].transform,&base=bakedObstacleTransforms[i];
+            double matrix[16]={1,0,0,0,0,1,0,0,0,0,1,0,m[12]-base[12],m[13]-base[13],m[14]-base[14],1};
+            const auto primPath=viewerRoot+"/Obstacles/Obstacle_"+std::to_string(obstacles[i].id);
+            const auto handle=query(primPath.c_str());
+            try { write(handle,"omni:xform",matrix,kDLFloat,64,16,OVSTAGE_SEMANTIC_MATRIX); }
+            catch (...) { ovstage_release_query(stage,handle);throw; }
+            stageWait(stage,ovstage_release_query(stage,handle));
+        }
+        seal();stage::hierarchy(stage,ordinal);obstaclesDirty=false;
+    }
     // One ordered path-list query addresses every actor prim, so a frame's transforms
     // (and rare color changes) are each a single stage write instead of one per actor.
     std::vector<ActorInstance> actors;
@@ -580,6 +601,12 @@ void RtxView::render(const Camera &camera, int width, int height, const RenderPr
     if (!impl->scene || !impl->attached)
         return;
     Scene &scene = *impl->scene;
+    if(scene.obstaclesDirty)
+    {
+        std::vector<std::size_t> indices;
+        for(std::size_t i=0;i<scene.obstacles.size();++i)indices.push_back(i);
+        scene.writeObstacleTranslations(indices);
+    }
     const bool firstFrame = impl->pixels.empty();
     const auto trace = [&](const char *message) {
         if (firstFrame)
@@ -768,6 +795,7 @@ void RtxView::setOverlay(const std::string &layer)
     scene.cacheAreaVisibility();
     scene.overlay.replace(scene.stage, ++scene.ordinal, layer);
     scene.actorsDirty = true; // population can restore actors' authored transforms
+    scene.obstaclesDirty = true;
     // USD population can restore authored visibility when replacing the overlay.
     scene.writeAreaVisibility();
     scene.seal();
@@ -781,6 +809,46 @@ void RtxView::setOverlay(const std::string &layer)
 void RtxView::setActor(const ecm::Vec3 *feet, double radius, double height, double metersPerUnit)
 {
     setActors(feet ? std::vector<ActorInstance>{{0, *feet, radius, height, false}} : std::vector<ActorInstance>{}, metersPerUnit);
+}
+
+void RtxView::setObstacles(const std::vector<ecm::Obstacle> &obstacles)
+{
+    if(!loaded())return;
+    auto &scene=*impl->scene;
+    bool rebuild=obstacles.size()!=scene.obstacles.size();
+    std::vector<std::size_t> changed;
+    for(std::size_t i=0;i<obstacles.size()&&!rebuild;++i)
+    {
+        const auto &a=obstacles[i],&b=scene.obstacles[i];
+        rebuild=a.id!=b.id||a.mesh.indices!=b.mesh.indices||a.mesh.vertices.size()!=b.mesh.vertices.size();
+        for(std::size_t v=0;v<a.mesh.vertices.size()&&!rebuild;++v)
+            rebuild=a.mesh.vertices[v].x!=b.mesh.vertices[v].x||a.mesh.vertices[v].y!=b.mesh.vertices[v].y||
+                    a.mesh.vertices[v].z!=b.mesh.vertices[v].z;
+        for(std::size_t k=0;k<16&&!rebuild;++k)
+            if(k<12||k==15)rebuild=a.transform[k]!=b.transform[k];
+        for(const auto value:a.transform)
+            if(!std::isfinite(value))throw std::invalid_argument("Obstacle display needs finite transforms.");
+        if(a.transform!=b.transform||scene.obstaclesDirty)changed.push_back(i);
+    }
+    if(!rebuild)
+    {
+        auto next=obstacles;
+        scene.obstacles.swap(next);
+        scene.writeObstacleTranslations(changed);
+        return;
+    }
+    const auto layer=obstaclesLayer(scene.viewerRoot,obstacles);
+    auto next=obstacles;
+    std::vector<std::array<double,16>> baked;
+    for(const auto &obstacle:obstacles)baked.push_back(obstacle.transform);
+    scene.cacheAreaVisibility();
+    scene.obstacleLayer.replace(scene.stage,++scene.ordinal,layer);
+    scene.obstacles.swap(next);scene.bakedObstacleTransforms.swap(baked);scene.obstaclesDirty=false;
+    scene.actorsDirty=true;
+    scene.writeAreaVisibility();scene.seal();
+    stage::hierarchy(scene.stage,scene.ordinal);
+    rtxWait(impl->renderer,ovrtx_update_from_stage(impl->renderer,scene.ordinal));
+    impl->lastCamera={};impl->lastLens={};
 }
 
 void RtxView::setActors(const std::vector<ActorInstance> &actors, double metersPerUnit)
@@ -807,6 +875,7 @@ void RtxView::setActors(const std::vector<ActorInstance> &actors, double metersP
         std::vector<CapsuleShape> shapes;
         for (const auto &a : actors) shapes.push_back({a.id, a.radius / metersPerUnit, a.height / metersPerUnit});
         scene.actorLayer.replace(scene.stage, ++scene.ordinal, actorsLayer(scene.viewerRoot, shapes, scene.zUp));
+        scene.obstaclesDirty=true;
         scene.writeAreaVisibility();
         scene.seal();
         if (!actors.empty()) scene.bindActorQuery(actors);

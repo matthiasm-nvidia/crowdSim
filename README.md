@@ -527,7 +527,7 @@ permission-filtered table when necessary. Each table costs 16 bytes per physical
 surface, shared by actors using the same navigation profile.
 
 This is kinematic crowd movement: there are no triangle/capsule physics sweeps,
-gravity, foot animation, or moving scene obstacles. `GroundQuery::move` optionally
+gravity or foot animation. `GroundQuery::move` optionally
 checks a horizontal radius against cached chart boundary indices; the default zero
 radius retains the earlier center-only behavior. `sameFloor` tests local physical
 connectivity while ignoring permissions, so actors with different permission maps
@@ -535,6 +535,96 @@ can still avoid each other. Rendered capsules live under the viewer's excluded r
 Membership/size changes replace one actor layer; moving transforms and arrival
 colors are batched into one stage ordinal and hierarchy update per frame. The debug
 ECM overlay is not rebuilt for actor animation.
+
+### Obstacle meshes
+
+The portable libraries accept simplified obstacle meshes through `ecm/Obstacles.h`.
+Each `ecm::Obstacle` has a unique ID, a local triangle mesh in stage units and a
+column-major affine transform. Closed meshes block their solid interiors; open
+meshes block the cells touched by their faces. Supply simple collision geometry;
+this API does not simplify or reconstruct render meshes automatically.
+
+```cpp
+ecm::Obstacle crate;
+crate.id = 1;
+crate.mesh = simplifiedCrateMesh;
+crate.transform[12] = worldX; // translation in stage units
+
+// Standalone navigation: previousMap remains immutable and usable by readers.
+auto nextMap = ecm::updateObstacles(previousMap, {crate});
+
+// A crowd with existing actors: replace the complete obstacle set between ticks.
+crowd.setObstacles({crate});
+crate.transform[12] += oneMeterInStageUnits;
+crowd.setObstacles({crate});
+crowd.setObstacles({}); // remove all obstacles
+```
+
+Updates rasterize obstacle volumes against the prepared physical surfaces and actor
+height. They preserve floor identities, area permissions and underlying geometry;
+obstacle tops never become walkable floors. Occupancy is conservative at the
+prepared grid resolution. Radius clearance is checked against the resulting
+contours, and all overlapping charts covering a changed surface are rebuilt.
+Unchanged charts retain their geometry. `BuildStats::rebuiltCharts`, `reusedCharts`
+and `obstacleCells` describe the update. Rebuilding operates on whole charts, not
+individual Voronoi cells; a single-layer scene therefore rebuilds its single chart.
+
+`Crowd::setObstacles` constructs every active permission profile before switching
+any actors. Remaining routes are checked against the new collision geometry;
+valid routes continue without another A* query, while invalid or previously blocked
+routes enter the existing two-per-tick queue. Removing a blockage wakes blocked
+actors immediately. New actors supplied with the original map use the current
+obstacles too. An update covering a live actor, including its radius clearance,
+throws and leaves the crowd unchanged. Reset likewise rejects a covered checkpoint.
+
+Updates are explicit and synchronous. The standalone immutable-map operation can
+run on a caller-owned worker; the crowd API blocks until construction completes.
+There is no continuous collision prediction for moving mesh obstacles or automatic
+stationary/moving classification. The viewer does not automatically import dynamic
+obstacles from USD or reconstruct simplified meshes from render geometry.
+
+In the viewer, expand **Actor simulation**, set **Obstacle count**, then click
+**Add obstacles** below **Spawn actors**. Each click adds another batch of orange
+boxes, with each world-axis length sampled independently from 0.5 to 1.5 meters.
+Boxes sit on flat walkable floor. Placement checks the entire footprint, existing
+obstacle bounds, actor bodies, their currently rendered positions, reset positions
+and destinations. It keeps clearance for conservative obstacle rasterization and
+reports a partial count when the requested batch cannot fit. The viewer updates
+actor navigation, the ECM overlay and the preview route after placement. Boxes can
+also be added before spawning actors; later spawns respect them. Clearing/recreating
+the ECM or successfully loading another scene removes the generated boxes.
+
+Enable **Move obstacles** to continuously relocate existing boxes while actors run.
+**Obstacles per update** defaults to one, and **Update interval (s)** defaults to
+one second. The scheduler visits boxes in rotation; a box without a safe nearby
+position is skipped. Each accepted relocation jumps at most 1 m horizontally,
+preserving its ID, size and floor height. Actor bodies, rendered positions,
+reset points and destinations remain protected. These are discrete relocations,
+not swept physical movement. No updates are queued while actors are paused, and
+the next interval starts after the preceding update finishes, avoiding catch-up
+bursts if reconstruction takes longer than the configured interval.
+
+The panel reports average/maximum frame time over the last 120 frames, simulation
+and route-planning time, and the last/maximum obstacle-update cost. The detailed
+costs separate placement, preview-map reconstruction, crowd-profile updates,
+box transforms, ECM overlays and preview path queries. Crowd-profile time includes
+its map reconstruction and route validation; queued actor path searches are counted
+in normal simulation planning time. Automatic updates run in the normal frame loop
+without a busy dialog or discarded simulation delta, so stalls remain visible.
+Changed box translations update their existing render meshes; membership or geometry
+changes replace the obstacle layer. Navigation still rebuilds whole affected charts,
+so moving one box can remain expensive in a large single-chart scene.
+
+For a repeatable stress run (actor and initial box placement seeds are 42 while
+profiling), the same controls are available on the command line:
+
+```bat
+run.bat scenes\twoFloorWarehouse.usda --actors 100 --obstacles 30 --move-obstacles --obstacles-per-update 1 --obstacle-interval 1 --profile-frames 300
+```
+
+Each completed update also prints its phase timings. Turning off **Move obstacles**
+retains the last update measurements while frame timings continue, allowing a
+comparison with the stationary-box case.
 
 ### Profiling
 

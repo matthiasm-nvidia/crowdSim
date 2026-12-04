@@ -1,5 +1,6 @@
 #pragma once
 #include "Camera.h"
+#include <ecm/Obstacles.h>
 #include <cstdint>
 #include <ecm_ovstage/StageMesh.h>
 #include <functional>
@@ -62,6 +63,9 @@ class RtxView
     void setActor(const ecm::Vec3 *feet, double radius = 0.3, double height = 1.8, double metersPerUnit = 1);
     // One geometry layer; transforms/colors are batched into one stage update per frame.
     void setActors(const std::vector<ActorInstance> &actors, double metersPerUnit);
+    // Collision meshes in stage units. Unchanged meshes use translation-only updates;
+    // geometry/linear-transform changes replace the layer. Empty removes all boxes.
+    void setObstacles(const std::vector<ecm::Obstacle> &obstacles);
     // Runtime-only marker visibility. Showing restores each marker's authored visibility.
     // USD data and semantic area extraction are unaffected.
     void setAreaMarkersVisible(bool visible);
